@@ -136,7 +136,7 @@ def post_purchase_orders(self, po_id=None):
         # so a crashed worker never leaves a username permanently locked.
         with db.engine.connect() as lock_conn:
             acquired = lock_conn.execute(
-                text("SELECT GET_LOCK(:name, 0)"), {'name': lock_name}
+                text("SELECT GET_LOCK(:name, 60)"), {'name': lock_name}
             ).scalar()
             # Commit so SQLAlchemy's autobegun transaction is closed and the
             # cursor is fully finalised.  Without this MySQLdb raises

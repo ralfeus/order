@@ -67,3 +67,66 @@ class TestPostPurchaseOrdersDuplicateUsername(BaseTestCase):
 
         # _post_claimed_pos must have been called once per subcustomer
         self.assertEqual(mock_post.call_count, 2)
+
+
+class TestPostPurchaseOrdersLockContention(BaseTestCase):
+    """Race condition: Worker B marks a PO as 'posting' while Worker A holds
+    the advisory lock.  With GET_LOCK(0) Worker B gives up immediately and the
+    PO is orphaned; with GET_LOCK(timeout>0) Worker B waits, acquires the lock
+    after Worker A releases it, and processes the PO itself."""
+
+    def setUp(self):
+        super().setUp()
+        db.create_all()
+
+    def _register_lock_functions(self, always_fail=False):
+        """Register GET_LOCK / RELEASE_LOCK on the SQLite connection.
+
+        When *always_fail* is True, GET_LOCK always returns 0 (simulates a
+        lock permanently held — equivalent to the current timeout=0 behaviour
+        where the first attempt fails and there is no retry).
+
+        When *always_fail* is False, GET_LOCK returns 0 for timeout==0 and 1
+        for any positive timeout, simulating: non-blocking call fails; a
+        blocking call with a positive timeout eventually succeeds."""
+        with db.engine.connect() as conn:
+            raw = conn.connection.dbapi_connection
+            if always_fail:
+                raw.create_function('GET_LOCK', 2, lambda name, timeout: 0)
+            else:
+                raw.create_function('GET_LOCK', 2,
+                                    lambda name, timeout: 0 if timeout == 0 else 1)
+            raw.create_function('RELEASE_LOCK', 1, lambda name: 1)
+
+    def _make_pending_po(self):
+        sc = Subcustomer(name='Lock Race', username='lockrace', password='pass')
+        self.try_add_entity(sc)
+        order = Order()
+        self.try_add_entity(order)
+        sub = Suborder(order_id=order.id, subcustomer_id=sc.id)
+        self.try_add_entity(sub)
+        po = PurchaseOrder(suborder=sub, customer_id=sc.id,
+                           status=PurchaseOrderStatus.pending)
+        self.try_add_entity(po)
+        return po
+
+    @patch('app.purchase.jobs._post_claimed_pos')
+    def test_po_processed_when_lock_acquired_with_timeout(self, mock_post):
+        """POST succeeds when GET_LOCK uses a positive timeout (the fix)."""
+        po = self._make_pending_po()
+
+        # GET_LOCK(name, 0) → 0 (fail); GET_LOCK(name, N>0) → 1 (success after wait)
+        self._register_lock_functions(always_fail=False)
+
+        def fake_post(claimed_pos, uname, worker_id, logger):
+            for p in claimed_pos:
+                p.status = PurchaseOrderStatus.posted
+            db.session.commit()  # type: ignore
+
+        mock_post.side_effect = fake_post
+
+        post_purchase_orders.apply(kwargs={'po_id': po.id})
+
+        db.session.refresh(po)
+        self.assertEqual(po.status, PurchaseOrderStatus.posted,
+                         "PO must be posted when the worker waits for the lock")
