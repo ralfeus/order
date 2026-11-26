@@ -4,9 +4,10 @@ import logging
 import click
 from flask.cli import AppGroup
 
+from .models.eurocargo_shipping import URL_PARAM, EurocargoShipping
+
 eurocargo_cli = AppGroup('eurocargo', help='Eurocargo shipment tools.')
 
-URL_PARAM = 'eurocargo.shipment_url'
 logger = logging.getLogger(__name__)
 
 
@@ -25,7 +26,6 @@ def ship_invoice(invoice_id, dry_run, force):
     '''
     from app import db
     from app.invoices.models.invoice import Invoice
-    from .signal_handlers import _missing_fields, create_shipments
 
     invoice = db.session.get(Invoice, invoice_id)
     if invoice is None:
@@ -41,7 +41,7 @@ def ship_invoice(invoice_id, dry_run, force):
             skipped.append(order.id)
             click.echo(f'{order.id}: SKIPPED, shipment exists: {order.params[URL_PARAM]}')
             continue
-        missing = _missing_fields(order)
+        missing = EurocargoShipping.missing_fields(order)
         if missing:
             failed.append(order.id)
             click.echo(f'{order.id}: FAILED, missing {", ".join(missing)}')
@@ -53,8 +53,7 @@ def ship_invoice(invoice_id, dry_run, force):
         error = 'see log for details'
         try:
             order.params.pop(URL_PARAM, None)
-            create_shipments(order)
-            url = order.params.get(URL_PARAM)
+            url = EurocargoShipping.create_shipments(order)
             db.session.commit()
         except Exception as exc:  # keep processing remaining orders
             db.session.rollback()

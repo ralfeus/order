@@ -146,14 +146,14 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
         order.boxes = [OrderBox(length=30, width=20, height=10, weight=100, quantity=1)]
         db.session.commit()
 
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post:
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post:
             mock_post.return_value.json.return_value = {
                 'token': 'tok123', 'shipment_url': 'http://example.com/shipments/tok123'}
             order.set_status(OrderStatus.packed, self.actor)
 
         self.assertEqual(order.status, OrderStatus.packed)
         mock_post.assert_called_once()
-        self.assertEqual(mock_post.call_args.kwargs['json']['order_id'], order.id)
+        self.assertEqual(mock_post.call_args.kwargs['json']['external_ref'], order.id)
         self.assertEqual(order.params['eurocargo.shipment_token.1'], 'tok123')
 
     def _make_shippable_order(self, shipping, status=OrderStatus.po_created, **kwargs):
@@ -167,7 +167,7 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
         return order
 
     def _set_status_with_mocked_api(self, order, status):
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post:
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post:
             mock_post.return_value.json.return_value = {
                 'token': 'tok123', 'shipment_url': 'http://example.com/shipments/tok123'}
             order.set_status(status, self.actor)
@@ -220,8 +220,8 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
 
     def test_set_status_packed_api_error_keeps_status(self):
         order = self._make_shippable_order(EurocargoShipping.query.get(1))
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post, \
-                self.assertLogs('app.shipping.methods.eurocargo.signal_handlers',
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post, \
+                self.assertLogs('app.shipping.methods.eurocargo.models.eurocargo_shipping',
                                 level='ERROR') as logs:
             mock_post.return_value.raise_for_status.side_effect = \
                 requests.HTTPError('500 Server Error')
@@ -235,7 +235,7 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
 
     def test_set_status_packed_missing_fields_no_api_call(self):
         order = self._make_shippable_order(EurocargoShipping.query.get(1), email=None)
-        with self.assertLogs('app.shipping.methods.eurocargo.signal_handlers',
+        with self.assertLogs('app.shipping.methods.eurocargo.models.eurocargo_shipping',
                              level='ERROR') as logs:
             mock_post = self._set_status_with_mocked_api(order, OrderStatus.packed)
 
@@ -257,8 +257,8 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
 
     def _set_shipping_with_mocked_api(self, order, shipping_id, status_code=204,
                                       side_effect=None):
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.delete') as mock_delete, \
-             patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post:
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.delete') as mock_delete, \
+             patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post:
             mock_delete.return_value.status_code = status_code
             if status_code >= 400:
                 mock_delete.return_value.raise_for_status.side_effect = \
@@ -293,7 +293,7 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
     def test_shipping_change_delete_error_keeps_change_and_records_failure(self):
         order = self._with_shipment(self._make_shippable_order(
             EurocargoShipping.query.get(1), status=OrderStatus.packed), tokens=('tok1',))
-        with self.assertLogs('app.shipping.methods.eurocargo.signal_handlers',
+        with self.assertLogs('app.shipping.methods.eurocargo.models.eurocargo_shipping',
                              level='ERROR') as logs:
             self._set_shipping_with_mocked_api(order, 999, status_code=500)
 
@@ -305,7 +305,7 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
     def test_shipping_change_delete_network_error_records_failure(self):
         order = self._with_shipment(self._make_shippable_order(
             EurocargoShipping.query.get(1), status=OrderStatus.packed), tokens=('tok1',))
-        with self.assertLogs('app.shipping.methods.eurocargo.signal_handlers',
+        with self.assertLogs('app.shipping.methods.eurocargo.models.eurocargo_shipping',
                              level='ERROR'):
             self._set_shipping_with_mocked_api(
                 order, 999, side_effect=requests.ConnectionError('down'))
@@ -408,8 +408,11 @@ class _ShippedHandlerMixin:
         from app.shipping.methods.eurocargo.models.eurocargo_shipping import EurocargoShipping
         order.shipping.__class__ = EurocargoShipping
         order.shipping.id = 1
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post, \
-             patch('app.shipping.methods.eurocargo.signal_handlers._eur_rate',
+        # Route the mock's consign() to the real implementation so helpers run.
+        order.shipping.consign.side_effect = lambda o, config=None: \
+            EurocargoShipping.consign(order.shipping, o, config)
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post, \
+             patch('app.shipping.methods.eurocargo.models.eurocargo_shipping._eur_rate',
                    return_value=eur_rate):
             mock_post.return_value.status_code = 201
             mock_post.return_value.json.return_value = {
@@ -458,7 +461,7 @@ class TestOnSaleOrderShippedSignalHandler(_ShippedHandlerMixin, BaseTestCase):
         order = self._make_order(boxes=[box], total_weight=1000)
         mock_post = self._post(order)
         payload = mock_post.call_args[1]['json']
-        self.assertEqual(payload['order_id'], 'ORD-TEST-001')
+        self.assertEqual(payload['external_ref'], 'ORD-TEST-001')
 
     def test_single_box_dimensions_passed(self):
         box = self._make_box(40, 30, 20)
@@ -503,7 +506,7 @@ class TestOnSaleOrderShippedSignalHandler(_ShippedHandlerMixin, BaseTestCase):
         boxes = [self._make_box(40, 30, 20), self._make_box(50, 40, 30)]
         order = self._make_order(boxes=boxes, total_weight=4000)
         mock_post = self._post(order)
-        order_ids = [p['order_id'] for p in self._all_payloads(mock_post)]
+        order_ids = [p['external_ref'] for p in self._all_payloads(mock_post)]
         self.assertEqual(order_ids, ['ORD-TEST-001-1', 'ORD-TEST-001-2'])
 
     def test_two_distinct_boxes_each_has_own_dimensions(self):
@@ -525,7 +528,7 @@ class TestOnSaleOrderShippedSignalHandler(_ShippedHandlerMixin, BaseTestCase):
         box = self._make_box(40, 30, 20, quantity=2)
         order = self._make_order(boxes=[box], total_weight=4000)
         mock_post = self._post(order)
-        order_ids = [p['order_id'] for p in self._all_payloads(mock_post)]
+        order_ids = [p['external_ref'] for p in self._all_payloads(mock_post)]
         self.assertEqual(order_ids, ['ORD-TEST-001-1', 'ORD-TEST-001-2'])
 
     def test_mixed_qty_seq_is_global(self):
@@ -534,7 +537,7 @@ class TestOnSaleOrderShippedSignalHandler(_ShippedHandlerMixin, BaseTestCase):
         order = self._make_order(boxes=[box1, box2], total_weight=6000)
         mock_post = self._post(order)
         self.assertEqual(mock_post.call_count, 3)
-        order_ids = [p['order_id'] for p in self._all_payloads(mock_post)]
+        order_ids = [p['external_ref'] for p in self._all_payloads(mock_post)]
         self.assertEqual(order_ids, ['ORD-TEST-001-1', 'ORD-TEST-001-2', 'ORD-TEST-001-3'])
 
     def test_multi_box_first_url_stored(self):
@@ -604,7 +607,7 @@ class TestOnSaleOrderShippedSignalHandler(_ShippedHandlerMixin, BaseTestCase):
     def test_non_eurocargo_shipping_skipped(self):
         order = self._make_order()
         from app.shipping.methods.eurocargo.signal_handlers import on_sale_order_packed
-        with patch('app.shipping.methods.eurocargo.signal_handlers.requests.post') as mock_post:
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post:
             on_sale_order_packed(order)  # shipping.__class__ is MagicMock, not EurocargoShipping
             mock_post.assert_not_called()
 
@@ -901,3 +904,127 @@ class TestEurocargoShippingAdminAPI(BaseTestCase):
         self.assertIn(self.client.post(
             '/api/v1/admin/shipping/eurocargo/10/settings',
             json={'first_leg': '1.5'}).status_code, [404, 405])
+
+
+class TestEurocargoShippingConsign(BaseTestCase):
+    '''Unit tests for EurocargoShipping.consign()'''
+
+    def setUp(self):
+        super().setUp()
+        db.create_all()
+        self.try_add_entities([
+            Currency(code='EUR', rate=0.5),
+            Country(id='DE', name='Germany'),
+            EurocargoShipping(id=1, name='Eurocargo Shipping'),
+        ])
+
+    def _make_order(self, **kwargs):
+        order = MagicMock()
+        order.id = 'ORD-TEST-1'
+        order.email = kwargs.get('email', 'test@example.com')
+        order.address = '1 Test St'
+        order.city_eng = 'Berlin'
+        order.country_id = 'DE'
+        order.zip = '10115'
+        order.phone = '+49123'
+        order.tracking_id = None
+        order.total_weight = 1000
+        order.customer_name = 'Test Customer'
+        order.invoice_id = None
+        order.invoice = None
+        order.order_products = []
+        order.params = {}
+        box = MagicMock()
+        box.length, box.width, box.height, box.quantity = 30, 20, 10, 1
+        order.boxes = [box]
+        return order
+
+    def _mock_post(self):
+        mock = MagicMock()
+        mock.return_value.status_code = 201
+        mock.return_value.json.return_value = {
+            'token': 'tok1', 'shipment_url': 'http://example.com/shipments/tok1'}
+        mock.return_value.raise_for_status = MagicMock()
+        return mock
+
+    def test_consign_calls_eurocargo_api(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = self._make_order()
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post',
+                   self._mock_post()) as mock_post:
+            result = shipping.consign(order)
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.kwargs['json']['external_ref'], 'ORD-TEST-1')
+
+    def test_consign_stores_token_and_url_in_params(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = self._make_order()
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post',
+                   self._mock_post()):
+            shipping.consign(order)
+        self.assertEqual(order.params['eurocargo.shipment_token.1'], 'tok1')
+        self.assertEqual(order.params['eurocargo.shipment_url'],
+                         'http://example.com/shipments/tok1')
+
+    def test_consign_returns_result_with_shipment_url(self):
+        from app.shipping.models.consign_result import ConsignResult
+        shipping = EurocargoShipping.query.get(1)
+        order = self._make_order()
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post',
+                   self._mock_post()):
+            result = shipping.consign(order)
+        self.assertIsInstance(result, ConsignResult)
+        self.assertEqual(result.tracking_id, 'http://example.com/shipments/tok1')
+        self.assertEqual(result.next_step_url, 'http://example.com/shipments/tok1')
+
+    def test_consign_missing_email_returns_empty_result_and_logs_error(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = self._make_order(email=None)
+        with patch('app.shipping.methods.eurocargo.models.eurocargo_shipping.requests.post') as mock_post, \
+             self.assertLogs('app.shipping.methods.eurocargo.models.eurocargo_shipping',
+                             level='ERROR') as logs:
+            result = shipping.consign(order)
+        mock_post.assert_not_called()
+        self.assertEqual(result.tracking_id, '')
+        self.assertIn('missing email', logs.output[0])
+
+    def test_consign_is_consign_implemented_flag(self):
+        self.assertTrue(EurocargoShipping._consign_implemented)
+
+
+class TestEurocargoShippingPrint(BaseTestCase):
+    '''Unit tests for EurocargoShipping.print()'''
+
+    def setUp(self):
+        super().setUp()
+        db.create_all()
+        self.try_add_entities([
+            EurocargoShipping(id=1, name='Eurocargo Shipping'),
+        ])
+
+    def test_print_returns_pdf_bytes(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = MagicMock()
+        order.id = 'ORD-123'
+        pdf = shipping.print(order)
+        self.assertIsInstance(pdf, bytes)
+        self.assertTrue(pdf.startswith(b'%PDF'), 'Result should be a PDF')
+
+    def test_print_uses_client_config_in_barcode_value(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = MagicMock()
+        order.id = 'ORD-123'
+        # Verify that different client configs produce different PDFs
+        with patch.dict(self.app.config, {'EUROCARGO_API_CLIENT': 'CLIENT-A'}):
+            pdf_a = shipping.print(order)
+        with patch.dict(self.app.config, {'EUROCARGO_API_CLIENT': 'CLIENT-B'}):
+            pdf_b = shipping.print(order)
+        self.assertNotEqual(pdf_a, pdf_b)
+
+    def test_print_works_without_client_config(self):
+        shipping = EurocargoShipping.query.get(1)
+        order = MagicMock()
+        order.id = 'ORD-456'
+        pdf = shipping.print(order)
+        self.assertIsInstance(pdf, bytes)
+        self.assertTrue(pdf.startswith(b'%PDF'))

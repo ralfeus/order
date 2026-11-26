@@ -27,7 +27,8 @@
                 "FLASK_ENV": "development",
                 "FLASK_DEBUG": "1",
                 "OM_APP_NAME": "order_master",
-                "OM_CONFIG_FILE": "config-default.json"
+                "OM_CONFIG_FILE": "config-default.json",
+                "EUROCARGO_API_CLIENT": "talya"
             },
             "args": [
                 "run",
