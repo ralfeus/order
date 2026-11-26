@@ -463,8 +463,8 @@ def _account_lock(username: str, timeout: int):
 
 
 class AtomyAza(PurchaseOrderVendorBase):
-    '''Manages purchase orders at AtomyAza. All orders are placed with
-    the company account set by AZA_LOGIN and AZA_PASSWORD'''
+    '''Manages purchase orders at AtomyAza. Orders are placed with the suborder's
+    subcustomer credentials when available, with AZA_LOGIN/AZA_PASSWORD as fallback'''
     def __init__(self, browser=None, logger: Optional[logging.Logger]=None,
                  config: Optional[dict[str, Any]]=None, **_kwargs):
         super().__init__()
@@ -473,36 +473,44 @@ class AtomyAza(PurchaseOrderVendorBase):
             config = current_app.config
         self.__config: dict[str, Any] = config
         self._logger = logger or logging.getLogger(type(self).__name__)
-        self.__session: Optional[requests.Session] = None
 
     def __str__(self):
         return "AtomyAza"
 
-    def __get_session(self, purchase_order: Optional[PurchaseOrder]=None
-                      ) -> requests.Session:
-        '''Logs in once and reuses the session for all purchase orders'''
-        if self.__session is None:
-            username = self.__config.get('AZA_LOGIN')
-            password = self.__config.get('AZA_PASSWORD')
-            if not username or not password:
-                raise PurchaseOrderError(purchase_order, self,
-                    "AZA_LOGIN and AZA_PASSWORD must be configured")
+    def __login(self, purchase_order: Optional[PurchaseOrder]=None
+                ) -> tuple[requests.Session, str]:
+        '''Logs in and returns (session, username). Tries subcustomer credentials first,
+        falls back to AZA_LOGIN/AZA_PASSWORD. Called fresh on every use.
+        TODO: cache sessions by username to avoid re-login on each call'''
+        proxy = self.__config.get('AZA_SOCKS5_PROXY', '')
+        subcustomer = (purchase_order.suborder.subcustomer
+                       if purchase_order and purchase_order.suborder else None)
+        if subcustomer and subcustomer.username and subcustomer.password:
             try:
-                self.__session = aza_login(username, password,
-                                           self.__config.get('AZA_SOCKS5_PROXY', ''))
-            except (AzaLoginError, requests.RequestException) as ex:
-                raise PurchaseOrderError(purchase_order, self,
-                    f"Couldn't log in to AtomyAza: {ex}") from ex
-        return self.__session
+                return aza_login(subcustomer.username, subcustomer.password, proxy), subcustomer.username
+            except AzaLoginError:
+                self._logger.warning(
+                    "Subcustomer %s login failed, falling back to company account",
+                    subcustomer.username)
+        username = self.__config.get('AZA_LOGIN')
+        password = self.__config.get('AZA_PASSWORD')
+        if not username or not password:
+            raise PurchaseOrderError(purchase_order, self,
+                "AZA_LOGIN and AZA_PASSWORD must be configured")
+        try:
+            return aza_login(username, password, proxy), username
+        except (AzaLoginError, requests.RequestException) as ex:
+            raise PurchaseOrderError(purchase_order, self,
+                f"Couldn't log in to AtomyAza: {ex}") from ex
 
     def post_purchase_order(self, purchase_order: PurchaseOrder
                             ) -> tuple[PurchaseOrder, dict[str, str]]:
         '''Posts the purchase order to AtomyAza.
         Returns the purchase order and products that couldn't be ordered'''
-        session = self.__get_session(purchase_order)
+        session, username = self.__login(purchase_order)
         logger = self._logger.getChild(purchase_order.id)
         try:
-            with _account_lock(self.__config['AZA_LOGIN'],
+            with _account_lock(username,
                                int(self.__config.get('AZA_PO_LOCK_TIMEOUT', LOCK_TIMEOUT))):
                 ordered_products: list[tuple[OrderProduct]] = []
                 try:
@@ -522,7 +530,6 @@ class AtomyAza(PurchaseOrderVendorBase):
                                           logger)
                     raise
         except AzaLoginError as ex:
-            self.__session = None
             raise PurchaseOrderError(purchase_order, self, str(ex)) from ex
         except requests.RequestException as ex:
             raise PurchaseOrderError(purchase_order, self, str(ex)) from ex
@@ -576,7 +583,8 @@ class AtomyAza(PurchaseOrderVendorBase):
         from_date = min(created) - timedelta(days=1) if created \
             else date.today() - timedelta(weeks=1)
         # Orders are dated in Korean time, which can be the next day already
-        lines = _get_order_lines(self.__get_session(), from_date,
+        session, _ = self.__login()
+        lines = _get_order_lines(session, from_date,
                                  date.today() + timedelta(days=1))
         orders: dict[str, list[int]] = {}
         for line in lines:

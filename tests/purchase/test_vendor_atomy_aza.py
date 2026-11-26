@@ -612,10 +612,26 @@ class TestAtomyAzaVendor(AzaTestCase):
             self.vendor.post_purchase_order(self.po)
         self.assertIn('Connection reset', str(ctx.exception))
 
-    def test_session_is_reused(self):
+    def test_login_called_per_post(self):
         self.vendor.post_purchase_order(self.po)
         self.vendor.post_purchase_order(self.po)
-        self.mocks['login'].assert_called_once()
+        self.assertEqual(self.mocks['login'].call_count, 2)
+
+    def test_post_purchase_order_uses_subcustomer_credentials(self):
+        self.suborder.subcustomer.username = 'sub_user'
+        self.suborder.subcustomer.password = 'sub_pass'
+        self.vendor.post_purchase_order(self.po)
+        self.mocks['login'].assert_called_once_with('sub_user', 'sub_pass', '')
+
+    def test_post_purchase_order_fallback_on_subcustomer_login_failure(self):
+        self.suborder.subcustomer.username = 'sub_user'
+        self.suborder.subcustomer.password = 'sub_pass'
+        self.mocks['login'].side_effect = [AzaLoginError('Wrong password'), 'company_session']
+        with self.assertLogs(level='WARNING') as logs:
+            self.vendor.post_purchase_order(self.po)
+        self.assertEqual(self.mocks['login'].call_count, 2)
+        self.mocks['login'].assert_called_with('company', 'secret', '')
+        self.assertTrue(any('sub_user' in line for line in logs.output))
 
     def _update(self, *lines: tuple[int, ...]) -> PurchaseOrder:
         self.po.vendor_po_id = '26101803073003'
