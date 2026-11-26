@@ -1120,6 +1120,9 @@ class AtomyQuick(PurchaseOrderVendorBase):
             status_element = element.cssselect("span.m-stat")
             if len(status_element) == 0:
                 status_element = element.cssselect("div.txt-state span:first-child")
+            if len(status_element) == 0:
+                self._logger.warning("Could not find status element for order, skipping")
+                continue
             orders.append({
                 "id": element.cssselect("input[name='hSaleNum']")[0].attrib["value"],
                 "status": status_element[0].text.strip(),

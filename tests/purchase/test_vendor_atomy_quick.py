@@ -241,6 +241,32 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         self.try_add_entities([subcustomer, suborder, po])
         AtomyQuick(config=current_app.config).update_purchase_order_status(po)
 
+    @patch("app.purchase.models.vendors.atomy_quick.atomy_login2",
+           return_value="fake_cookie=value")
+    @patch("app.purchase.models.vendors.atomy_quick.get_html")
+    def test_get_po_status_missing_status_element(self, mock_get_html, mock_atomy_login):
+        """Orders whose <li> has no status element must be skipped, not raise IndexError."""
+        from lxml.etree import fromstring
+        from common.exceptions import NoPurchaseOrderError
+        mock_get_html.return_value = fromstring('''
+            <div class="my_odr_gds">
+                <ul>
+                <li>
+                    <input type="hidden" name="hSaleNum" value="7012504030099999"/>
+                </li>
+                </ul>
+            </div>''')
+        subcustomer = Subcustomer(username="40697460", password="Magnit135!")
+        suborder = Suborder(order=Order())
+        po = p.PurchaseOrder(
+            suborder=suborder, vendor_po_id='7012504030099999', customer=subcustomer
+        )
+        self.try_add_entities([subcustomer, suborder, po])
+        # The order is skipped (no status element), so the PO won't be found — but
+        # must not raise IndexError; NoPurchaseOrderError is the expected outcome.
+        with self.assertRaises(NoPurchaseOrderError):
+            AtomyQuick(config=current_app.config).update_purchase_order_status(po)
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for __login (no real browser)
