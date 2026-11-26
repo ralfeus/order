@@ -1,3 +1,5 @@
+0.1 Ensure copy of ~/.claude/CLAUDE.md is stored in project's folder as DEFAULT.md
+0.2 Always read DEFAULT.md first and follow it
 1. Before writing any code, describe your approach, rationale and wait for approval
 2. If the requirements I give you are ambiguous, ask clarifying questions before writing any code
 3. After you finish any code, list the edge cases and suggest test cases to cover them.
