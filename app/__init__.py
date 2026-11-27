@@ -59,6 +59,8 @@ def create_app(config=None):
     if isinstance(app.config.get('CACHE_MEMCACHED_SERVERS'), str):
         app.config['CACHE_MEMCACHED_SERVERS'] = app.config['CACHE_MEMCACHED_SERVERS'].split(',')
     init_logging(app)
+    from app.utils.audit import init_audit
+    init_audit(app)
 
     Bootstrap(app)
     cache.init_app(app)
