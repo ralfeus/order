@@ -4,6 +4,10 @@ networks:
 
 volumes:
   builder-output:
+  # Application log files (ADR 0001), one volume per tenant, shared by its
+  # web and celery containers
+  order-logs:
+  om-2-logs:
 
 services:
   # neo4j:
@@ -119,13 +123,15 @@ services:
       - 5000:5000
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
+      - order-logs:/app/logs
     networks:
       - order
     environment:
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=order
       - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
-      
+      - LOG_DIR=/app/logs
+
   browser:
     image: mcr.microsoft.com/playwright:v1.58.0-noble
     init: true
@@ -146,12 +152,15 @@ services:
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
       - /Users/ralfeus/Projects/order/upload:/app/upload
+      - order-logs:/app/logs
     environment:
       - CELERY=1
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=order
       - BROWSER_URL=ws://browser:3333
       - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
+      - LOG_DIR=/app/logs
+      - LOG_RETENTION_DAYS=365
     networks:
       - order
 
@@ -168,11 +177,13 @@ services:
       - host.docker.internal:host-gateway
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
+      - om-2-logs:/app/logs
     networks:
       - order
     environment:
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=om-2
+      - LOG_DIR=/app/logs
   om-celery-2:
     build:
       context: .
@@ -184,10 +195,13 @@ services:
       - host.docker.internal:host-gateway
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
+      - om-2-logs:/app/logs
     environment:
       - CELERY=1
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=om-2
       - BROWSER_URL=ws://browser:3000
+      - LOG_DIR=/app/logs
+      - LOG_RETENTION_DAYS=365
     networks:
       - order
