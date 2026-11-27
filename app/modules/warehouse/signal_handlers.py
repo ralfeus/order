@@ -66,7 +66,9 @@ def on_order_product_saving(order_product, payload, **_extra):
 
 def on_purchase_order_deleting(sender: PurchaseOrder, **_extra):
     from app.modules.warehouse.models.purchase_order_warehouse import PurchaseOrderWarehouse
-    PurchaseOrderWarehouse.query.filter_by(purchase_order_id=sender.id).delete()
+    # Through the ORM so the removal is audited; flushed before the PO's delete
+    for link in PurchaseOrderWarehouse.query.filter_by(purchase_order_id=sender.id):
+        db.session.delete(link)
 
 def on_purchase_order_saving(purchase_order, warehouse_id=None, **kwargs):
     from app.modules.warehouse.models.warehouse import Warehouse
