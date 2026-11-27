@@ -158,10 +158,9 @@ $(document).ready(function() {
         .on('change', () => { update_total_weight(Object.entries(g_cart)) });
 
     load_dictionaries();
-    g_dictionaries_loaded
-        .then(() => {
-            product_code_autocomplete($('.item-code'));
-        });
+    // Bound right away so codes typed while dictionaries load aren't lost.
+    // get_product() waits for the dictionaries itself
+    product_code_autocomplete($('.item-code'));
     product_quantity_change($('input.item-quantity'));
     set_comment_size_limit();
 });
@@ -404,6 +403,11 @@ async function get_attached_orders_weight() {
 function get_product(line_input, batch_load=false) {
     var promise = $.Deferred()
     var product_line = $(line_input).closest('tr')[0];
+    g_dictionaries_loaded.then(() => resolve_product(line_input, product_line, batch_load, promise));
+    return promise;
+}
+
+function resolve_product(line_input, product_line, batch_load, promise) {
     if (line_input.value) {
         var products = find_products(line_input.value);
         if (products.length == 0) {
@@ -432,7 +436,6 @@ function get_product(line_input, batch_load=false) {
         update_item_subtotal(product_line);
         promise.resolve();
     }
-    return promise;
 }
 
 function get_products() {
@@ -562,7 +565,7 @@ function update_shipping_methods(country, weight) {
 function product_code_autocomplete(target) {
     target.autocomplete({
         source: (query, response) => {
-            var result = g_products.filter(product =>
+            var result = (g_products || []).filter(product =>
                 product.value.includes(query.term)
                 || (product.label && product.label.includes(query.term))
             );
