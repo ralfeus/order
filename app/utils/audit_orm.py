@@ -79,7 +79,7 @@ def _json_safe(prop: ColumnProperty, value: Any) -> Any:
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, enum.Enum):
-        return value.value
+        return value.name  # as an Enum column stores it
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f'<{len(value)} bytes>'
     if isinstance(value, (str, int, float, bool, list, dict)):
@@ -243,6 +243,39 @@ def _write(session: Session) -> None:
                  snapshot=e.get('snapshot'), changes=e.get('changes'),
                  related=e.get('related') or None)
         for e in entries])
+
+
+def _plain(value: Any) -> Any:
+    ''' A JSON-safe form of a value not tied to a column '''
+    if isinstance(value, enum.Enum):
+        return value.name
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def audit_bulk(session: Session, entity: str, *, rows: int, changes: dict,
+               entity_id: Any = None, related: dict | None = None,
+               action: str = 'bulk_updated') -> None:
+    ''' Audit a statement that bypasses the ORM (Core ``update()``/``delete()``):
+    one row for the whole statement, added to the same transaction. ``rows`` is
+    the statement's rowcount; nothing is written when it changed no rows. '''
+    if not rows:
+        return
+    ctx = get_audit_context()
+    session.add(AuditLog(
+        request_id=ctx.request_id, actor=ctx.actor, actor_type=ctx.actor_type,
+        entity=entity, entity_id=entity_id, action=action,
+        snapshot={'rows': rows}, changes=_plain(changes),
+        related=_plain(related) or None))
 
 
 @event.listens_for(Session, 'after_transaction_end')

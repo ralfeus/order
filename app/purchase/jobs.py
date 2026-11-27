@@ -15,6 +15,7 @@ from common.exceptions import AtomyLoginError, PurchaseOrderError
 from app.orders.models.order_product import OrderProductStatus
 from app.orders.models.subcustomer import Subcustomer
 from app.purchase.models import PurchaseOrder, PurchaseOrderStatus
+from app.utils.audit_orm import audit_bulk
 from .models.vendor_manager import PurchaseOrderVendorManager
 
 @celery.on_after_finalize.connect #type: ignore
@@ -102,6 +103,8 @@ def post_purchase_orders(self, po_id=None):
                    PurchaseOrder.status == PurchaseOrderStatus.pending)
             .values(status=PurchaseOrderStatus.posting)
         )
+        audit_bulk(db.session, 'purchase_order', entity_id=po_id, rows=result.rowcount, #type: ignore
+                   changes={'status': [PurchaseOrderStatus.pending, PurchaseOrderStatus.posting]})
         db.session.commit() #type: ignore
         if result.rowcount == 0:
             logger.info("[%s] PO %s is not in pending state, nothing to do", worker_id, po_id)
@@ -171,7 +174,7 @@ def post_purchase_orders(self, po_id=None):
                     while True:
                         if not po_id:
                             # Batch mode: claim any remaining pending POs under the lock.
-                            db.session.execute( #type: ignore
+                            claimed = db.session.execute( #type: ignore
                                 update(PurchaseOrder)
                                 .where(
                                     PurchaseOrder.customer_id == subcustomer.id,
@@ -179,6 +182,10 @@ def post_purchase_orders(self, po_id=None):
                                 )
                                 .values(status=PurchaseOrderStatus.posting)
                             )
+                            audit_bulk(db.session, 'purchase_order', rows=claimed.rowcount, #type: ignore
+                                       related={'subcustomer': subcustomer.id},
+                                       changes={'status': [PurchaseOrderStatus.pending,
+                                                           PurchaseOrderStatus.posting]})
                             db.session.commit() #type: ignore
 
                         posting_pos = _get_posting_pos_for_customer(
