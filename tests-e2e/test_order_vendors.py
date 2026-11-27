@@ -87,6 +87,21 @@ def test_unique_code_shows_vendor(order_page: Page, posted_orders):
     assert items[0]['product_key'] == 'AtomyAza:Z9'
 
 
+def test_code_typed_before_products_loaded(context: BrowserContext, user, posted_orders):
+    '''Code typed while the product list is still loading must still be resolved'''
+    held = []
+    context.route('**/api/v1/product', lambda route: held.append(route))
+    login(context, 'buyer')
+    page = context.new_page()
+    page.goto('/orders/new')
+    type_code(page, 'Z9')
+    page.wait_for_function('() => true')
+    assert held, 'product list request was not issued'
+    for route in held:
+        route.continue_()
+    expect(first_row(page).locator('.item-name')).to_contain_text('(AtomyAza) AZA Z9')
+
+
 def test_ambiguous_code_offers_choice(order_page: Page, posted_orders):
     type_code(order_page, '1')
     chooser = first_row(order_page).locator('select.product-chooser')
