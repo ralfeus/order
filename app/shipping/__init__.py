@@ -22,7 +22,7 @@ def register_blueprints(flask_app):
     shipping_methods_dir = os.path.dirname(__file__) + '/methods'
     files = os.listdir(shipping_methods_dir)
     for file in files:
-        if file.startswith('__'):
+        if file.startswith('__') or file.startswith('.'):
             continue
         module_name = os.path.splitext(file)[0]
         try:

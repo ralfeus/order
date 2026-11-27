@@ -311,7 +311,7 @@ class TestInitLogging(TestCase):
                                config={'LOG_LEVEL': 'INFO', **config})
 
     def test_log_dir_writes_same_format_as_console(self):
-        init_logging(self._app(LOG_DIR=self._dir.name))
+        init_logging(self._app(OM_LOG_DIR=self._dir.name))
         root = logging.getLogger()
         [file_handler] = [h for h in root.handlers if isinstance(h, DailyFileHandler)]
         console = [h for h in root.handlers

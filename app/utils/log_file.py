@@ -1,6 +1,6 @@
 ''' Durable copy of the application log in daily files.
 
-With ``LOG_DIR`` set, every record the root logger emits is also appended to
+With ``OM_LOG_DIR`` set, every record the root logger emits is also appended to
 ``app-YYYY-MM-DD.log`` (UTC day) in that directory, in the console format.
 
 Several processes (gunicorn workers, celery) write the same file: each opens it
@@ -98,6 +98,7 @@ def configure_log_file(directory: str, logger: Optional[logging.Logger] = None,
             logger.removeHandler(handler)
             handler.close()
     if not directory:
+        logger.warning('LOG_DIR is empty: no durable log copy will be written')
         return
     handler = DailyFileHandler(directory)
     if formatter:

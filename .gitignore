@@ -79,6 +79,7 @@ upload
 data
 app/static/invoices/
 cache/
+logs
 tenants/
 temp.json
 

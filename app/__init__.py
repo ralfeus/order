@@ -183,7 +183,7 @@ def init_logging(flask_app):
     handler.setFormatter(formatter)
     logger.addHandler(handler)
     # Durable copy in daily files; fails startup if the directory is unwritable
-    configure_log_file(flask_app.config.get('LOG_DIR', ''), logger, formatter)
+    configure_log_file(flask_app.config.get('OM_LOG_DIR', ''), logger, formatter)
     logger.info("Starting %s", flask_app.name)
     logger.info("Log level is %s", logging.getLevelName(logger.level))
     flask_app.logger.setLevel(flask_app.config['LOG_LEVEL'])
