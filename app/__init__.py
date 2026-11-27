@@ -169,12 +169,16 @@ def init_db(app: Flask, db: SQLAlchemy):
         logger.info("No UWSGI environment is detected")
 
 def init_logging(flask_app):
+    from app.utils.log_file import UtcIsoFormatter, configure_log_file
     logger = logging.getLogger()
     logger.setLevel(flask_app.config['LOG_LEVEL'])
+    formatter = UtcIsoFormatter(
+        fmt="%(asctime)s\t%(levelname)s\t%(name)s:%(funcName)s()[%(filename)s:%(lineno)d]: %(message)s")
     handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(
-        fmt="%(asctime)s\t%(levelname)s\t%(name)s:%(funcName)s()[%(filename)s:%(lineno)d]: %(message)s"))
+    handler.setFormatter(formatter)
     logger.addHandler(handler)
+    # Durable copy in daily files; fails startup if the directory is unwritable
+    configure_log_file(flask_app.config.get('LOG_DIR', ''), logger, formatter)
     logger.info("Starting %s", flask_app.name)
     logger.info("Log level is %s", logging.getLevelName(logger.level))
     flask_app.logger.setLevel(flask_app.config['LOG_LEVEL'])

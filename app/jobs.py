@@ -6,8 +6,10 @@ from celery.utils.log import get_task_logger
 import os
 import requests
 from tqdm import tqdm
+from celery.schedules import crontab
 from app.models.file import File
 from app import celery, db
+from app.utils.log_file import maintain_log_files
 from common.utils.atomy import URL_BASE
 from common.utils.aza import AzaLoginError
 from product_importer import get_atomy_products
@@ -16,6 +18,7 @@ from product_importer.aza import VENDOR as AZA_VENDOR, get_aza_products
 IMAGE_TIMEOUT = 30
 AZA_IMPORT_PERIOD = 86400
 AZA_CATEGORIES_SETTING = 'product_import.aza.categories'
+LOG_RETENTION_DAYS = 365
 
 @celery.on_after_finalize.connect #type: ignore
 def setup_periodic_tasks(sender, **kwargs):
@@ -25,6 +28,18 @@ def setup_periodic_tasks(sender, **kwargs):
     sender.add_periodic_task(
         current_app.config.get('AZA_IMPORT_PERIOD', AZA_IMPORT_PERIOD),
         import_aza_products, name="Import products from AtomyAza")
+    sender.add_periodic_task(crontab(hour=0, minute=30), maintain_log_files_job,
+        name="Compress and expire application log files")
+
+@celery.task
+def maintain_log_files_job():
+    '''Gzips earlier days' log files in LOG_DIR, deletes those past retention'''
+    from flask import current_app
+    directory = current_app.config.get('LOG_DIR')
+    if not directory:
+        return
+    maintain_log_files(directory, int(current_app.config.get('LOG_RETENTION_DAYS')
+                                      or LOG_RETENTION_DAYS))
 
 @celery.task
 def import_products():
