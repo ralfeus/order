@@ -60,6 +60,73 @@ class TestAdminApi(BaseTestCase):
         )
         self.assertEqual(res.status_code, 409)
 
+    def _audit_rows(self, **filters):
+        from sqlalchemy import select
+        from app.models.audit_log import AuditLog
+        query = select(AuditLog).order_by(AuditLog.id)
+        for key, value in filters.items():
+            query = query.where(getattr(AuditLog, key) == value)
+        return db.session.scalars(query).all()
+
+    def test_delete_user_is_audited(self):
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/10")
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(db.session.get(User, 10))
+        [row] = self._audit_rows(entity='user', action='deleted')
+        self.assertEqual(row.entity_id, 'user1')
+        self.assertEqual((row.actor, row.actor_type), ('root', 'admin'))
+
+    def test_delete_admin_without_records(self):
+        ''' Role links no longer block deletion: they go with the user '''
+        db.session.add(User(id=30, username='root2', password_hash='x', enabled=True,
+                            roles=[db.session.get(Role, 10)]))
+        db.session.commit()
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/30")
+        self.assertEqual(res.status_code, 200)
+        db.session.expire_all()
+        self.assertIsNone(db.session.get(User, 30))
+        self.assertEqual([u.username for u in db.session.get(Role, 10).users], ['root'])
+
+    def test_cannot_delete_yourself(self):
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/10,0")
+        self.assertEqual(res.status_code, 409)
+        self.assertIn('yourself', res.json['error'])
+        db.session.expire_all()
+        self.assertIsNotNone(db.session.get(User, 0))
+        self.assertIsNotNone(db.session.get(User, 10))  # nothing deleted
+
+    def test_cannot_delete_yourself_with_padded_id(self):
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/00")
+        self.assertEqual(res.status_code, 409)
+        db.session.expire_all()
+        self.assertIsNotNone(db.session.get(User, 0))
+
+    def test_invalid_ids_rejected(self):
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/10,abc")
+        self.assertEqual(res.status_code, 400)
+        db.session.expire_all()
+        self.assertIsNotNone(db.session.get(User, 10))
+
+    def test_blocked_user_rolls_back_whole_request(self):
+        ''' user2 has an order: neither user is deleted '''
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/10,20")
+        self.assertEqual(res.status_code, 409)
+        db.session.expire_all()
+        self.assertIsNotNone(db.session.get(User, 10))
+        self.assertIsNotNone(db.session.get(User, 20))
+        self.assertEqual(self._audit_rows(action='deleted'), [])
+
+    def test_delete_unknown_ids_is_noop(self):
+        self.login('root', '1')
+        res = self.client.delete("/api/v1/admin/user/999")
+        self.assertEqual(res.status_code, 200)
+
     def test_save_user(self):
         id = int(datetime.now().timestamp())
         self.try_add_entities(

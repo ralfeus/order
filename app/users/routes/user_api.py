@@ -181,16 +181,33 @@ def create_user():
 @login_required
 @roles_required('admin')
 def delete_user(user_ids):
-    '''Deletes a user by its user_id'''
+    '''Deletes users by their comma-separated ids. Deleted through the ORM, so
+    every deletion is audited and the users' role links go with them. Users
+    still referenced by business records (orders, payments...) are not deleted.
+    An admin can't delete themselves; as only admins can call this, that also
+    keeps at least one admin.'''
     logger = current_app.logger.getChild('delete_user')
     result = None
     try:
-        User.query.filter(User.id.in_(user_ids.split(','))).delete(synchronize_session='fetch')
+        # Parsed, so '00' or ' 0' can't slip past the self-check below
+        ids = [int(user_id) for user_id in user_ids.split(',')]
+    except ValueError:
+        result = jsonify({'error': f"Invalid user ids: {user_ids}"})
+        result.status_code = 400
+        return result
+    if current_user.id in ids:
+        result = jsonify({'error': "You can't delete yourself"})
+        result.status_code = 409
+        return result
+    try:
+        for user in User.query.filter(User.id.in_(ids)):
+            db.session.delete(user) #type: ignore
         db.session.commit() #type: ignore
         result = jsonify({
             'status': 'success'
         })
     except IntegrityError:
+        db.session.rollback() #type: ignore
         logger.warning("Can't delete user %s as it's used in some orders", user_ids)
         result = jsonify({
             'error': f"Can't delete user {user_ids} as it's used in some orders"
