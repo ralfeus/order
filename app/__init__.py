@@ -157,6 +157,9 @@ def init_db(app: Flask, db: SQLAlchemy):
     # from sqlalchemy import text
     logger = logging.getLogger('init_db()')
     db.init_app(app)
+    # Registers the Session listeners that write every ORM change to audit_log
+    # (not `import app.utils...`: that would rebind the `app` parameter)
+    from app.utils import audit_orm  # noqa: F401 pylint: disable=import-outside-toplevel,unused-import
 
     def _dispose_db_pool():
         with app.app_context():
