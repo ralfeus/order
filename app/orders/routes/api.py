@@ -7,7 +7,7 @@ import re
 from flask import Response, abort, current_app, jsonify, request
 from flask_security import current_user, login_required, roles_required
 
-from sqlalchemy import and_, delete, not_, or_, select # type: ignore
+from sqlalchemy import and_, not_, or_, select # type: ignore
 from sqlalchemy.exc import IntegrityError, OperationalError, DataError
 
 from common.exceptions import EmptySuborderError, NoShippingRateError, \
@@ -391,17 +391,9 @@ def user_save_order(order_id):
             for order_product in order_products:
                 current_app.logger.info("Removing product %s from suborder %s",
                     order_product.product_id, order_product.suborder_id)
-                from ..models.order_product import OrderProductStatusEntry
-                db.session.execute(
-                    delete(OrderProductStatusEntry).where(
-                        OrderProductStatusEntry.order_product_id == order_product.id
-                    ).execution_options(synchronize_session='fetch')
-                )
-                db.session.execute(
-                    delete(OrderProduct).where(
-                        OrderProduct.id == order_product.id
-                    ).execution_options(synchronize_session='fetch')
-                )
+                order_product.delete()  # with its status history, audited
+            # The refresh below reads the database: no_autoflush is on
+            db.session.flush() # type: ignore
             # Remove empty suborders
             for suborder in order.suborders:
                 db.session.refresh(suborder)

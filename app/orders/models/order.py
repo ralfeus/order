@@ -260,7 +260,7 @@ class Order(db.Model, BaseModel): # type: ignore
     def delete(self):
         for suborder in self.suborders:
             suborder.delete()
-        OrderParam.query.filter_by(order_id=self.id).delete()
+        # order_params go with the order (cascade delete-orphan), audited
         super().delete()
 
     @classmethod
