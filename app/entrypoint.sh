@@ -6,7 +6,10 @@ if [ "$CELERY" = "1" ]; then
          --schedule-filename /tmp/celerybeat-schedule \
          --queues "$CELERY_QUEUE"
 else
-    # Fail fast: never serve requests against an outdated schema
+    # Fail fast: never serve requests against an outdated schema.
+    # An empty (new tenant) database first gets the schema of the models,
+    # stamped as migrated: the migration history doesn't start from empty.
+    FLASK_APP=app flask bootstrap-db
     FLASK_APP=app flask db upgrade
     exec gunicorn --bind 0.0.0.0:5000 \
         -w "${GUNICORN_WORKERS:-5}" \

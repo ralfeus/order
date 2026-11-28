@@ -66,6 +66,8 @@ def create_app(config=None):
     cache.init_app(app)
     init_db(app, db)
     migrate.init_app(app, db, compare_type=True)
+    from app.utils.db_bootstrap import bootstrap_db_command
+    app.cli.add_command(bootstrap_db_command)
     init_celery(celery, app)
     
     from app.users.models.user import User
@@ -102,7 +104,7 @@ def create_app(config=None):
     return app
 
 def register_components(flask_app):
-    import_models(flask_app)
+    import_models()
     from app.routes.api import api
     from app.routes.client import client
     import app.currencies
@@ -133,7 +135,7 @@ def register_components(flask_app):
 
     load_modules(flask_app)
 
-def import_models(flask_app):
+def import_models():
     import app.currencies.models #pyright: ignore
     import app.addresses.models
     import app.orders.models
@@ -150,8 +152,9 @@ def import_models(flask_app):
     import app.shipping.methods.fedex.models.fedex
     import app.shipping.methods.weight_based.models.weight_based
     import app.users.models
-    with flask_app.app_context():
-        db.create_all()
+    # No db.create_all() here: the schema is owned by migrations. `flask db
+    # upgrade` builds the app first, so creating tables here would make every
+    # migration that adds a table fail with "Table ... already exists".
 
 def init_db(app: Flask, db: SQLAlchemy):
     # from sqlalchemy import text
