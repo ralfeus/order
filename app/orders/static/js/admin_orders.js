@@ -258,11 +258,11 @@ async function format(row, data) {
     $('#comment', order_details).val(data.comment);
     $('#order-params', order_details).DataTable({
         data: Object.entries(order.params)
-            .map((e) =>
-                Object.entries(e[1]).map((s) => ({
-                    type: e[0],
-                    name: s[0],
-                    value: s[1].replace("\n", "<br />"),
+            .map(([type, group]) =>
+                flatten_params(group).map(([name, value]) => ({
+                    type: type,
+                    name: name,
+                    value: String(value).replace("\n", "<br />"),
                 }))
             )
             .flat(),
@@ -273,6 +273,22 @@ async function format(row, data) {
         ]
     });
     return order_details;
+}
+
+/**
+ * Turns nested order params back into dotted names:
+ * {shipment_token: {1: 'x'}} -> [['shipment_token.1', 'x']]
+ * @param {object} params - nested params of one group
+ * @param {string} prefix - name of the enclosing level
+ * @returns {Array} list of [name, value] pairs
+ */
+function flatten_params(params, prefix = '') {
+    return Object.entries(params).flatMap(([key, value]) => {
+        const name = prefix ? `${prefix}.${key}` : key;
+        return value !== null && typeof value === 'object'
+            ? flatten_params(value, name)
+            : [[name, value]];
+    });
 }
 
 function create_invoice(rows, currency) {
