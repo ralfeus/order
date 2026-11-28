@@ -264,26 +264,26 @@ class TestMaintainLogFilesJob(TestCase):
     def setUp(self):
         from tests import app  # the tests package creates the app
         self.config = app.config
-        self._saved = {k: self.config.get(k) for k in ('LOG_DIR', 'LOG_RETENTION_DAYS')}
+        self._saved = {k: self.config.get(k) for k in ('OM_LOG_DIR', 'LOG_RETENTION_DAYS')}
         self.addCleanup(self.config.update, self._saved)
 
     def test_uses_configured_directory_and_retention(self):
         import app.jobs as jobs
-        self.config.update(LOG_DIR='/logs', LOG_RETENTION_DAYS='30')
+        self.config.update(OM_LOG_DIR='/logs', LOG_RETENTION_DAYS='30')
         with patch('app.jobs.maintain_log_files') as maintain:
             jobs.maintain_log_files_job()
         maintain.assert_called_once_with('/logs', 30)
 
     def test_default_retention_is_365_days(self):
         import app.jobs as jobs
-        self.config.update(LOG_DIR='/logs', LOG_RETENTION_DAYS=None)
+        self.config.update(OM_LOG_DIR='/logs', LOG_RETENTION_DAYS=None)
         with patch('app.jobs.maintain_log_files') as maintain:
             jobs.maintain_log_files_job()
         maintain.assert_called_once_with('/logs', 365)
 
     def test_no_log_dir_does_nothing(self):
         import app.jobs as jobs
-        self.config.update(LOG_DIR='')
+        self.config.update(OM_LOG_DIR='')
         with patch('app.jobs.maintain_log_files') as maintain:
             jobs.maintain_log_files_job()
         maintain.assert_not_called()

@@ -16,7 +16,7 @@ where this application differs:
 ## Decision
 
 ### Application log
-- With `LOG_DIR` set, every root-logger record is also appended to
+- With `OM_LOG_DIR` set, every root-logger record is also appended to
   `app-YYYY-MM-DD.log` (UTC day) there, in the console format. Empty = console only.
 - Timestamps are ISO 8601 UTC with milliseconds (`2026-11-27T08:56:40.698Z`).
 - Each record is one `O_APPEND` write, so all processes of a tenant share the file.
@@ -24,7 +24,7 @@ where this application differs:
 - A daily Celery beat job (00:30 UTC) gzips days before yesterday and deletes
   files older than `LOG_RETENTION_DAYS` (default **365**), under a file lock so
   one process does it. Yesterday stays plain: a process may still write it.
-- The app refuses to start if `LOG_DIR` cannot be written. A later write failure
+- The app refuses to start if `OM_LOG_DIR` cannot be written. A later write failure
   (disk full) is reported on stderr and the request is served.
 - Files are mode 0640: logs may hold personal data.
 
@@ -67,4 +67,4 @@ where this application differs:
   Core `update()` / `delete()`. A model can opt out with `__audit__ = False`.
 - Masking is by column name; a secret stored as a `settings.value` is not masked.
 - Log files exist on one host per tenant volume; backing them up is separate.
-- Production must mount `LOG_DIR` on persistent storage, one per tenant.
+- Production must mount `OM_LOG_DIR` on persistent storage, one per tenant.

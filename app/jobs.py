@@ -33,9 +33,9 @@ def setup_periodic_tasks(sender, **kwargs):
 
 @celery.task
 def maintain_log_files_job():
-    '''Gzips earlier days' log files in LOG_DIR, deletes those past retention'''
+    '''Gzips earlier days' log files in OM_LOG_DIR, deletes those past retention'''
     from flask import current_app
-    directory = current_app.config.get('LOG_DIR')
+    directory = current_app.config.get('OM_LOG_DIR')
     if not directory:
         return
     maintain_log_files(directory, int(current_app.config.get('LOG_RETENTION_DAYS')

@@ -49,7 +49,7 @@ class DailyFileHandler(logging.Handler):
     ''' Appends records to one file per UTC day.
 
     Raises OSError on creation if the directory cannot be written, so a
-    misconfigured LOG_DIR stops the application at startup. A write failing
+    misconfigured OM_LOG_DIR stops the application at startup. A write failing
     later (disk full) is reported on stderr and never fails the caller.
     '''
 
@@ -98,7 +98,7 @@ def configure_log_file(directory: str, logger: Optional[logging.Logger] = None,
             logger.removeHandler(handler)
             handler.close()
     if not directory:
-        logger.warning('LOG_DIR is empty: no durable log copy will be written')
+        logger.warning('OM_LOG_DIR is empty: no durable log copy will be written')
         return
     handler = DailyFileHandler(directory)
     if formatter:
