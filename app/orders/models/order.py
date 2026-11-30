@@ -29,7 +29,8 @@ import app.purchase.models as p
 from app.settings.models.setting import Setting
 from app.shipping.models.shipping import Shipping
 from app.users.models.user import User
-from common.exceptions import OrderError, UnfinishedOrderError
+from common.exceptions import OrderError, ShipmentNotReadyError, \
+    UnfinishedOrderError
 
 from .order_product import OrderProduct
 from .order_status import OrderStatus
@@ -38,6 +39,9 @@ ORDER_ID = 'orders.id'
 # Once the order is handed over for shipping its shipping method is fixed
 SHIPPING_LOCKED_STATUSES = (OrderStatus.ready_to_ship, OrderStatus.shipped,
                             OrderStatus.at_warehouse, OrderStatus.shipment_is_paid)
+# Statuses an order is handed over for shipping with; entering them requires
+# the shipping method's is_ready_to_ship() consent
+HANDOVER_STATUSES = (OrderStatus.ready_to_ship, OrderStatus.shipped)
 
 class OrderBox(db.Model, BaseModel): # type: ignore
     ''' Specific box used in order '''
@@ -145,6 +149,7 @@ class Order(db.Model, BaseModel): # type: ignore
         elif isinstance(value, int):
             value = OrderStatus(value)
 
+        self._check_ready_to_ship(value)
         if value not in [OrderStatus.pending, OrderStatus.can_be_paid]:
             self.purchase_date_sort = datetime(9999, 12, 31)
         if value == OrderStatus.shipped:
@@ -169,6 +174,24 @@ class Order(db.Model, BaseModel): # type: ignore
             return
         from app.orders.signals import sale_order_status_changed
         sale_order_status_changed.send(self, old_status=old_status, new_status=value)
+
+    def _check_ready_to_ship(self, new_status: OrderStatus):
+        '''Raises ShipmentNotReadyError when the order is being handed over
+        for shipping (moved to ready_to_ship or shipped from a status before
+        that) and its shipping method says it isn't ready.
+        Attached orders follow to shipped, so they are checked upfront too,
+        before any of them is changed and paid.'''
+        if new_status == OrderStatus.shipped:
+            for ao in self.attached_orders:
+                ao._check_ready_to_ship(new_status)
+        if new_status not in HANDOVER_STATUSES \
+                or self.status in SHIPPING_LOCKED_STATUSES \
+                or self.shipping is None:
+            return
+        ready, reason = self.shipping.is_ready_to_ship(self)
+        if not ready:
+            raise ShipmentNotReadyError(
+                f"Order {self.id} can't be set to {new_status.name}: {reason}")
 
     def set_shipping(self, shipping_method_id):
         '''Changes the order's shipping method.

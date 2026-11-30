@@ -39,6 +39,10 @@ class NoShippingRateError(Exception):
 class OrderError(Exception):
     pass
 
+class ShipmentNotReadyError(OrderError):
+    '''The order's shipping method refuses to hand the order over for
+    shipping (see Shipping.is_ready_to_ship())'''
+
 class PaymentError(Exception):
     pass
 

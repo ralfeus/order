@@ -11,7 +11,8 @@ from sqlalchemy import and_, not_, or_, select # type: ignore
 from sqlalchemy.exc import IntegrityError, OperationalError, DataError
 
 from common.exceptions import EmptySuborderError, NoShippingRateError, \
-    OrderError, SubcustomerParseError, ProductNotFoundError, UnfinishedOrderError
+    OrderError, SubcustomerParseError, ProductNotFoundError, UnfinishedOrderError, \
+    ShipmentNotReadyError
 
 from app import db
 from app.currencies.models import Currency
@@ -700,7 +701,7 @@ def admin_save_order(order_id):
     if payload.get('status'):
         try:
             order.set_status(payload['status'], current_user)
-        except UnfinishedOrderError as ex:
+        except (UnfinishedOrderError, ShipmentNotReadyError) as ex:
             logger.info(str(ex))
             abort(Response(str(ex), status=409))
         except NoShippingRateError:

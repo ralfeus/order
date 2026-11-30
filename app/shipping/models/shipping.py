@@ -89,7 +89,17 @@ class Shipping(db.Model, BaseModel):  # type: ignore
             logging.debug("Couldn't get shipping cost to %s by %s", country, self)
             return False, f"No shipping rate to {country.name}"
         
-    def consign(self, sender: Address, sender_contact: ShippingContact, 
+    def is_ready_to_ship(self, order) -> tuple[bool, str]:
+        '''Checks whether *order* can be handed over for shipping, i.e. moved
+        to ready_to_ship or shipped.  Unlike can_ship(), which tells whether
+        the method may be chosen for an order, this checks that the order has
+        everything the method needs to actually ship it.
+
+        :param Order order: order to check
+        :returns tuple[bool, str]: readiness flag and, if not ready, the reason'''
+        return True, ""
+
+    def consign(self, sender: Address, sender_contact: ShippingContact,
                 recipient: Address, rcpt_contact: ShippingContact,
                 items: list[ShippingItem], boxes: list[Box], config: dict[str, Any]
                 ) -> ConsignResult:

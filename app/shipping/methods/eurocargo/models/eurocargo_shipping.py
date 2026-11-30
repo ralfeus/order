@@ -83,6 +83,13 @@ class EurocargoShipping(Shipping):
             return True, ""
         return False, f"No shipping rate to {country.name if isinstance(country, Country) else country_id}"
 
+    def is_ready_to_ship(self, order) -> tuple[bool, str]:
+        '''The order must have everything a Eurocargo shipment requires'''
+        missing = self.missing_fields(order)
+        if missing:
+            return False, f"Missing for Eurocargo shipment: {', '.join(missing)}"
+        return True, ""
+
     def consign(self, order, config=None) -> ConsignResult:
         '''Create Eurocargo shipment(s) for *order*, one per physical box.
 

@@ -1376,6 +1376,22 @@ class TestOrdersApi(BaseTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(self.user.balance, 0)
 
+    def test_set_status_refused_when_shipping_not_ready(self):
+        gen_id = f"{__name__}-{int(datetime.now().timestamp())}"
+        self.try_add_entities([Order(id=gen_id, user=self.user,
+                                     status=OrderStatus.packed,
+                                     shipping_method_id=1, country_id="c1")])
+        with patch.object(Shipping, "is_ready_to_ship",
+                          return_value=(False, "No boxes defined for the order")):
+            res = self.try_admin_operation(
+                lambda: self.client.post(
+                    f"/api/v1/admin/order/{gen_id}", json={"status": "ready_to_ship"}
+                )
+            )
+        self.assertEqual(res.status_code, 409)
+        self.assertIn("No boxes defined", res.get_data(as_text=True))
+        self.assertEqual(db.session.get(Order, gen_id).status, OrderStatus.packed)
+
     def test_create_order_draft(self):
         self.try_add_entities(
             [

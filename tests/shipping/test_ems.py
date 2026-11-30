@@ -84,3 +84,22 @@ class TestShippingEMS(BaseTestCase):
         res = self.try_admin_operation(
             lambda: self.client.get(f'/admin/shipping/ems/label?order_id={order.id}'))
         self.assertEqual(res.status_code, 400)
+
+
+class TestEMSReadyToShip(BaseTestCase):
+    '''EMS.is_ready_to_ship() requires order boxes'''
+
+    def setUp(self):
+        super().setUp()
+        db.create_all()
+
+    def test_no_boxes_not_ready(self):
+        ready, reason = EMS().is_ready_to_ship(Order())
+        self.assertFalse(ready)
+        self.assertIn('No boxes', reason)
+
+    def test_with_boxes_ready(self):
+        from app.orders.models.order import OrderBox
+        order = Order()
+        order.boxes = [OrderBox(length=10, width=10, height=10, weight=100, quantity=1)]
+        self.assertEqual(EMS().is_ready_to_ship(order), (True, ''))

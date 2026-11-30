@@ -244,6 +244,42 @@ class TestEurocargoShippingOrderIntegration(BaseTestCase):
         self.assertIn('missing email', logs.output[0])
 
     # ------------------------------------------------------------------
+    # is_ready_to_ship(): everything a shipment needs
+    # ------------------------------------------------------------------
+
+    def test_ready_to_ship_when_nothing_missing(self):
+        order = self._make_shippable_order(EurocargoShipping.query.get(1))
+        self.assertEqual(order.shipping.is_ready_to_ship(order), (True, ''))
+
+    def test_not_ready_to_ship_names_each_missing_field(self):
+        from app.orders.models.order import OrderBox
+        cases = {
+            'email': lambda o: setattr(o, 'email', None),
+            'address': lambda o: setattr(o, 'address', ''),
+            'boxes': lambda o: setattr(o, 'boxes', []),
+            'box dimensions': lambda o: setattr(o, 'boxes', [OrderBox(
+                length=30, width=None, height=10, weight=100, quantity=1)]),
+        }
+        for field, spoil in cases.items():
+            with self.subTest(field=field):
+                order = self._make_shippable_order(EurocargoShipping.query.get(1))
+                spoil(order)
+                ready, reason = order.shipping.is_ready_to_ship(order)
+                self.assertFalse(ready)
+                self.assertIn(field, reason)
+
+    def test_set_status_ready_to_ship_refused_when_fields_missing(self):
+        from common.exceptions import ShipmentNotReadyError
+        order = self._make_shippable_order(EurocargoShipping.query.get(1),
+                                           status=OrderStatus.packed, email=None)
+        for status in (OrderStatus.ready_to_ship, OrderStatus.shipped):
+            with self.subTest(status=status):
+                with self.assertRaises(ShipmentNotReadyError) as ctx:
+                    self._set_status_with_mocked_api(order, status)
+                self.assertIn('email', str(ctx.exception))
+                self.assertEqual(order.status, OrderStatus.packed)
+
+    # ------------------------------------------------------------------
     # Shipping method change → delete / re-create
     # ------------------------------------------------------------------
 

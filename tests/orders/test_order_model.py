@@ -392,3 +392,107 @@ class TestOrderStatusChangedSignal(BaseTestCase):
         self.assertIs(first, second)
         self._order().set_status(OrderStatus.packed, self.user)
         self.assertEqual(len(self.received), 1)
+
+
+class TestOrderReadyToShipGuard(BaseTestCase):
+    '''Order.set_status() asks Shipping.is_ready_to_ship() before handing
+    the order over for shipping'''
+
+    def setUp(self):
+        super().setUp()
+        db.create_all()
+        self.user = User(
+            username='test_ready_to_ship_user',
+            email='test_ready_to_ship@test.com',
+            password_hash='pbkdf2:sha256:150000$bwYY0rIO$320d11e791b3a0f1d0742038ceebf879b8182898cbefee7bf0e55b9c9e9e5576',
+            enabled=True,
+        )
+        self.shipping = Shipping(id=1, name='Shipping1')
+        self.try_add_entities([self.user, self.shipping])
+        from unittest.mock import patch
+        self.check = patch.object(Shipping, 'is_ready_to_ship',
+                                  autospec=True,
+                                  return_value=(False, 'not ready')).start()
+        self.addCleanup(patch.stopall)
+
+    def _order(self, status, shipping=None):
+        order = Order(user=self.user, status=status,
+                      shipping=shipping or self.shipping)
+        self.try_add_entity(order)
+        return order
+
+    def test_base_shipping_is_always_ready(self):
+        from unittest.mock import patch
+        patch.stopall()
+        order = self._order(OrderStatus.packed)
+        self.assertEqual(self.shipping.is_ready_to_ship(order), (True, ''))
+        order.set_status(OrderStatus.ready_to_ship, self.user)
+        self.assertEqual(order.status, OrderStatus.ready_to_ship)
+
+    def test_handover_from_earlier_status_blocked(self):
+        from common.exceptions import ShipmentNotReadyError, OrderError
+        for old in (OrderStatus.pending, OrderStatus.po_created,
+                    OrderStatus.packed, OrderStatus.cancelled):
+            for new in (OrderStatus.ready_to_ship, OrderStatus.shipped):
+                with self.subTest(old=old, new=new):
+                    order = self._order(old)
+                    with self.assertRaises(ShipmentNotReadyError) as ctx:
+                        order.set_status(new, self.user)
+                    self.assertIsInstance(ctx.exception, OrderError)
+                    self.assertIn('not ready', str(ctx.exception))
+                    self.assertEqual(order.status, old)
+
+    def test_handover_allowed_when_ready(self):
+        self.check.return_value = (True, '')
+        order = self._order(OrderStatus.packed)
+        order.set_status(OrderStatus.ready_to_ship, self.user)
+        self.assertEqual(order.status, OrderStatus.ready_to_ship)
+        self.check.assert_called_once_with(self.shipping, order)
+
+    def test_ready_to_ship_to_shipped_not_checked(self):
+        from unittest.mock import patch
+        order = self._order(OrderStatus.ready_to_ship)
+        with patch.object(Order, '_Order__pay'):
+            order.set_status(OrderStatus.shipped, self.user)
+        self.assertEqual(order.status, OrderStatus.shipped)
+        self.check.assert_not_called()
+
+    def test_other_transitions_not_checked(self):
+        order = self._order(OrderStatus.po_created)
+        order.set_status(OrderStatus.packed, self.user)
+        self.assertEqual(order.status, OrderStatus.packed)
+        self.check.assert_not_called()
+
+    def test_order_without_shipping_not_checked(self):
+        order = Order(user=self.user, status=OrderStatus.packed)
+        self.try_add_entity(order)
+        order.set_status(OrderStatus.ready_to_ship, self.user)
+        self.assertEqual(order.status, OrderStatus.ready_to_ship)
+        self.check.assert_not_called()
+
+    def test_blocked_shipped_does_not_pay(self):
+        from unittest.mock import patch
+        from common.exceptions import ShipmentNotReadyError
+        order = self._order(OrderStatus.packed)
+        with patch.object(Order, '_Order__pay') as pay:
+            with self.assertRaises(ShipmentNotReadyError):
+                order.set_status(OrderStatus.shipped, self.user)
+            pay.assert_not_called()
+
+    def test_unready_attached_order_blocks_before_any_change(self):
+        from unittest.mock import patch
+        from common.exceptions import ShipmentNotReadyError
+        other = Shipping(id=2, name='Shipping2')
+        self.try_add_entity(other)
+        self.check.side_effect = lambda shipping, order: \
+            (shipping is self.shipping, 'attached not ready')
+        main = self._order(OrderStatus.ready_to_ship)
+        attached = self._order(OrderStatus.packed, shipping=other)
+        main.attached_orders = [attached]
+        with patch.object(Order, '_Order__pay') as pay:
+            with self.assertRaises(ShipmentNotReadyError) as ctx:
+                main.set_status(OrderStatus.shipped, self.user)
+            pay.assert_not_called()
+        self.assertIn('attached not ready', str(ctx.exception))
+        self.assertEqual(main.status, OrderStatus.ready_to_ship)
+        self.assertEqual(attached.status, OrderStatus.packed)

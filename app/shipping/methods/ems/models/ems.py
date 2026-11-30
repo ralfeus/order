@@ -101,7 +101,13 @@ class EMS(Shipping):
             logger.debug(f"There is no rate to country {country}. Can't ship")
             return False, f"No shipping rate to {country.name}"
 
-    def consign(self, sender: Address, sender_contact: ShippingContact, 
+    def is_ready_to_ship(self, order) -> tuple[bool, str]:
+        '''EMS needs the boxes the order is packed in'''
+        if not order.boxes:
+            return False, "No boxes defined for the order"
+        return True, ""
+
+    def consign(self, sender: Address, sender_contact: ShippingContact,
                 recipient: Address, rcpt_contact: ShippingContact,
                 items: list[ShippingItem], boxes: list[Box], config: dict[str, Any]={}):
         try:
