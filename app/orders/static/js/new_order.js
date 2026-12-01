@@ -414,8 +414,8 @@ function resolve_product(line_input, product_line, batch_load, promise) {
             $.ajax({
                 url: '/api/v1/product/' + encodeURIComponent(line_input.value),
                 success: data => {
-                    set_matching_product(product_line, data, batch_load);
-                    promise.resolve();
+                    Promise.resolve(set_matching_product(product_line, data, batch_load))
+                        .then(() => promise.resolve());
                 },
                 error: (data) => {
                     // $('.modal-body').text(data.responseText);
@@ -425,8 +425,9 @@ function resolve_product(line_input, product_line, batch_load, promise) {
                 }
             });
         } else {
-            set_matching_product(product_line, products, batch_load);
-            promise.resolve();
+            // Resolved only when the product is in the cart, so callers can update totals
+            Promise.resolve(set_matching_product(product_line, products, batch_load))
+                .then(() => promise.resolve());
         }
     } else {
         $('.item-name', product_line).html('');

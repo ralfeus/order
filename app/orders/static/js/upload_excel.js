@@ -91,8 +91,7 @@ async function load_excel(data) {
         }
         // console.log("Shipping after:", $('#shipping').val());
     }
-    load_products(ws);
-
+    await load_products(ws);
 }
 
 async function add_product(current_node, item, product_id, quantity) {
@@ -118,7 +117,9 @@ function cleanup() {
     delete_subcustomer($('.btn-delete'));
 }
 
-function load_products(ws) {
+async function load_products(ws) {
+    // Products are resolved in parallel; totals are updated once all are in the cart
+    var loading_products = [];
     for (var i = 12; i <= 2000; i++) {
         // Line is beginning of a new subcustomer but no subcustomer data provided
         // it means no new entries in the file
@@ -149,9 +150,10 @@ function load_products(ws) {
                 $('.wait').hide();
                 return null;
             }
-            add_product(current_node, item, ws['A' + i].v, quantity);
+            loading_products.push(add_product(current_node, item, ws['A' + i].v, quantity));
             item++;
         }
-    }      
-    update_grand_subtotal();      
+    }
+    await Promise.all(loading_products);
+    await update_grand_subtotal();
 }
