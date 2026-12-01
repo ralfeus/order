@@ -9,7 +9,7 @@ function startup() {
 }
 
 function get_order(order_id) {
-    $('.wait').show();
+    wait_show();
     modals_off();
     $.ajax({
         url: '/api/v1/order/' + order_id + '?details=1',
@@ -17,14 +17,14 @@ function get_order(order_id) {
             g_dictionaries_loaded
                 .then(() => {
                     populate_order(data)
-                    .then(() => {
-                        $('.wait').hide();
+                    .finally(() => {
+                        wait_hide();
                         modals_on();
                     });
                 });
         },
         error: xhr => {
-            $('.wait').hide();
+            wait_hide();
             $('.modal-title').text('Something went wrong...');
             $('.modal-body').text(xhr.responseText);
             $('.modal').modal();
@@ -67,14 +67,13 @@ async function populate_order(order_data) {
             add_product(current_row, order_products[op])
             // await update_product(current_row, order_products[op])
         }
-        await update_subcustomer_local_shipping(current_node);
+        // Batch mode: totals and shipping are updated once all subcustomers are loaded
+        await update_subcustomer_local_shipping(current_node, true);
     }
-    update_shipping_methods(order_data.country.id, g_total_weight + g_box_weight)
-    .then(() => { 
-        $('#shipping').val(order_data.shipping.id);     
-        shipping_changed();
-        g_dictionaries_loaded.dec_counter();
-    });
+    // Updates total weight and shipping methods for it
+    await update_grand_subtotal();
+    $('#shipping').val(order_data.shipping.id);
+    shipping_changed();
 }
 
 function add_product(product_row, product) {

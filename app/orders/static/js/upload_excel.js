@@ -1,12 +1,13 @@
 var urlXLSX = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.8.0/xlsx.js";
 var urlJSZIP = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.8.0/jszip.js";
 
-var order_product_number = 0;
-
 $(document).ready(() => {
     $('#excel')
         .on('change',  async function() {
-            $('.wait').show();
+            if (!this.files.length) {
+                return;
+            }
+            wait_show();
             await g_dictionaries_loaded;
             read_file(this.files[0]);
             this.value = null;
@@ -18,8 +19,12 @@ function read_file(file) {
     const reader = new FileReader();
     reader.onload = async function(event) {
         modals_off();
-        await load_excel(event.target.result)
-        modals_on();
+        try {
+            await load_excel(event.target.result);
+        } finally {
+            modals_on();
+            wait_hide();
+        }
     };
     reader.readAsBinaryString(file)
 }
@@ -102,14 +107,7 @@ async function add_product(current_node, item, product_id, quantity) {
     var item_code_node = $('.item-code', current_node).last();
     item_code_node.val(product_id);
     $('input.item-quantity', current_node).last().val(quantity);
-    order_product_number++;
     await get_product(item_code_node[0], true);
-
-    order_product_number--;
-    if (!order_product_number) {
-        $('.wait').hide();
-    }
-
 }
 
 function cleanup() {
@@ -147,7 +145,6 @@ async function load_products(ws) {
                 modal("Load order", 
                     "Couldn't load order from the Excel spreadsheet. " +
                     "No first subcustomer was identified");
-                $('.wait').hide();
                 return null;
             }
             loading_products.push(add_product(current_node, item, ws['A' + i].v, quantity));

@@ -6,6 +6,23 @@ function round_up(number, signs) {
     return Math.ceil(number * Math.pow(10, signs)) / Math.pow(10, signs);
 }
 
+var g_wait_counter = 0;
+/**
+ * Shows the wait spinner. Each call must be paired with wait_hide(),
+ * so the spinner stays visible until all pending operations are done
+ */
+function wait_show() {
+    g_wait_counter++;
+    $('.wait').show();
+}
+
+function wait_hide() {
+    g_wait_counter = Math.max(g_wait_counter - 1, 0);
+    if (!g_wait_counter) {
+        $('.wait').hide();
+    }
+}
+
 var is_modals_on = true;
 function modals_off() {
     is_modals_on = false;

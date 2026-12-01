@@ -483,7 +483,7 @@ function get_shipping_cost(shipping_method, weight) {
 }
 
 function update_shipping_methods(country, weight) {
-    $('.wait').show();
+    wait_show();
     var promise = $.Deferred();
     $.ajax({
         url: `/api/v1/shipping/${country}/${weight}`,
@@ -492,7 +492,7 @@ function update_shipping_methods(country, weight) {
                 .map(e => product_key(e[1]) || product_code(e[1]))
                 .filter((value, index, self) => self.indexOf(value) === index),
         complete: () => {
-            $('.wait').hide();
+            wait_hide();
         },
         success: (data, _status, xhr) => {
             g_shipping_methods = data;
@@ -532,11 +532,11 @@ function update_shipping_methods(country, weight) {
                 );
             }
             shipping_changed();
-            $('.wait').show();
+            wait_show();
             $.ajax({
                 url: '/api/v1/shipping/rate/' + country + '/' + weight,
                 complete: () => {
-                    $('.wait').hide();
+                    wait_hide();
                     promise.resolve();
                 },
                 success: data => {
@@ -719,7 +719,7 @@ async function getPaymentButtons(orderId) {
 async function createStripePayment(orderId, paymentMethod) {
     try {
         // Show loading indicator
-        $('.wait').show();
+        wait_show();
 
         // Fetch order details to get the EUR amount
         const order = await $.ajax({
@@ -732,7 +732,7 @@ async function createStripePayment(orderId, paymentMethod) {
         const amountUser = round_up(parseFloat(order.total_user_currency) || 0, 0);
 
         if (amountUser <= 0) {
-            $('.wait').hide();
+            wait_hide();
             modal('Error', 'Order amount must be greater than zero to create a payment.');
             return;
         }
@@ -752,7 +752,7 @@ async function createStripePayment(orderId, paymentMethod) {
             })
         });
 
-        $('.wait').hide();
+        wait_hide();
 
         // Check if payment was created successfully
         if (paymentResponse.data && paymentResponse.data.length > 0) {
@@ -771,7 +771,7 @@ async function createStripePayment(orderId, paymentMethod) {
             modal('Error', 'Failed to create payment. Please try again.');
         }
     } catch (error) {
-        $('.wait').hide();
+        wait_hide();
         console.error('Error creating Stripe payment:', error);
 
         let errorMessage = 'Failed to create payment. ';
@@ -788,7 +788,7 @@ async function createStripePayment(orderId, paymentMethod) {
 }
 
 function submit_changes(_sender, draft=false) {
-    $('.wait').show();
+    wait_show();
     $.ajax({
         url: '/api/v1/order' + 
              (((typeof g_order_id !== 'undefined') && ($('#make_copy').val() != 'True')) 
@@ -830,7 +830,7 @@ function submit_changes(_sender, draft=false) {
             params: g_order.params
         }),
         complete: function() {
-            $('.wait').hide();
+            wait_hide();
         },
         success: async function(data, _status, _xhr) {
             if (data.status === 'success') {
