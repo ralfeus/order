@@ -164,8 +164,8 @@ def atomy_login2(username, password, socks5_proxy="") -> str:
 def get_bu_place_from_network(username) -> str:
     result = get_json(
         url=f"{URL_NETWORK_MANAGER}/api/v1/node/{username}",
-        get_data=lambda url, method, raw_data, headers, retries, ignore_ssl_check:
-            invoke_curl(url, raw_data, headers, method, False, retries, ignore_ssl_check),)
+        get_data=lambda url, method, raw_data, headers, retries, socks5_proxy, ignore_ssl_check:
+            invoke_curl(url, raw_data, headers, method, retries, socks5_proxy, ignore_ssl_check),)
     return result['center_code']
 
 def get_bu_place_from_page(username, password) -> str:
