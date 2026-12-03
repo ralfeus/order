@@ -117,7 +117,7 @@ function init_orders_table() {
             if (data.status != 'shipped') {
                 $('.btn-invoice', row).remove();
             }
-            if (data.status != 'shipped' || data.shipping?.type != 'eurocargo') {
+            if (!shipment_url(data)) {
                 $('.btn-pay-shipment', row).remove();
             }
         },
@@ -187,9 +187,18 @@ function open_order_invoice(target) {
         '/excel';
 }
 
+/**
+ * Eurocargo shipment payment URL of the order, if a shipment was created
+ * @param {object} data - order data
+ * @returns {string|undefined}
+ */
+function shipment_url(data) {
+    return data.params?.eurocargo?.shipment_url;
+}
+
 function pay_shipment(target) {
     var data = g_orders_table.row($(target).parents('tr')).data();
-    var shipmentUrl = data.params && data.params.eurocargo && data.params.eurocargo.shipment_url;
+    var shipmentUrl = shipment_url(data);
     if (!shipmentUrl) {
         alert('Shipment payment link is not available yet. Please try again in a moment.');
         return;
