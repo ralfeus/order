@@ -44,6 +44,8 @@ ERROR_AFFILIATED_BRANCH = "at you affiliated branch"
 MESSAGE_INACTIVE = "12개월 무실적 회원으로 일괄정리 대상자입니다. 상품 구매시 대상자에서 제외 됩니다."
 MESSAGE_REGISTRATION_NEEDED = "수당발생 안내"
 MESSAGE_VISA_RENEWAL = "비자갱신 안내"
+# Non-blocking warning shown on submitting an order paid via virtual account
+MESSAGE_REFUND_DEPOSITOR = "as a general rule, payments made via virtual account must be in the name of the person who placed the order"
 LOGIN_ATTEMPTS = 3
 
 ORDER_STATUSES = {
@@ -1040,6 +1042,14 @@ class AtomyQuick(PurchaseOrderVendorBase):
         page.locator('button[sheet-role="pay-button"]').click()
         message = page.locator('//p[@layer-role="message"]')
         sleep(1)
+        if message.count() > 0 and \
+                MESSAGE_REFUND_DEPOSITOR in (message.text_content() or '').lower():
+            self._logger.debug("Confirming refund depositor warning")
+            confirm_button = page.locator('button[layer-role="confirm-button"]')
+            try_click(confirm_button,
+                      lambda: confirm_button.wait_for(state='detached', timeout=10000),
+                      check_popups=False, logger=self._logger)
+            sleep(1)
         if message.count() > 0:
             # Some error happened. As I don't know what exactly, retry the PO
             triage_error(message.text_content() or '', page, self.__purchase_order)

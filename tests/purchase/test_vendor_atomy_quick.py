@@ -19,6 +19,7 @@ from app.purchase.models.vendors.atomy_quick import (
     AtomyQuick,
     MESSAGE_INACTIVE,
     MESSAGE_REGISTRATION_NEEDED,
+    MESSAGE_REFUND_DEPOSITOR,
     URL_BASE,
     try_click,
 )
@@ -496,3 +497,76 @@ class TestTryClickClosesLatePopup(BaseTestCase):
         page.locator.assert_called_with('[layer-role="close-button"]')
         self.assertEqual(
             [c[0] for c in order.mock_calls], ['popup_click', 'target_click'])
+
+
+@patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
+class TestAtomyQuickSubmitOrder(BaseTestCase):
+    """__submit_order must confirm the refund-depositor warning and proceed,
+    while still treating any other message as an error."""
+
+    MESSAGE_SELECTOR = '//p[@layer-role="message"]'
+    CONFIRM_SELECTOR = 'button[layer-role="confirm-button"]'
+
+    def _make_page(self, messages: list[str]):
+        """messages: texts of the message layers shown one after another.
+        Each confirm click dismisses the current one."""
+        page = MagicMock()
+        shown = list(messages)
+        message = MagicMock()
+        message.count.side_effect = lambda: 1 if shown else 0
+        message.text_content.side_effect = lambda: shown[0] if shown else None
+        confirm = MagicMock()
+        confirm.page = page
+        confirm.click.side_effect = lambda **kwargs: shown.pop(0)
+        others = {}
+
+        def locator(selector):
+            if selector == self.MESSAGE_SELECTOR:
+                return message
+            if selector == self.CONFIRM_SELECTOR:
+                return confirm
+            return others.setdefault(selector, MagicMock())
+
+        page.locator.side_effect = locator
+        return page, confirm
+
+    def _submit(self, page):
+        vendor = AtomyQuick(config=current_app.config)
+        vendor._AtomyQuick__purchase_order = MagicMock()
+        with patch.object(AtomyQuick, '_AtomyQuick__get_order_details',
+                          return_value={'vendor_po': '1', 'payment_account': '2',
+                                        'total_price': '3'}):
+            return vendor._AtomyQuick__submit_order(page)
+
+    def test_refund_depositor_warning_is_confirmed(self):
+        page, confirm = self._make_page([
+            'As a general rule, payments made via virtual account must be in '
+            'the name of the person who placed the order. \n\nIf a payment is '
+            'made under a different name and the order is subsequently '
+            'canceled, a refund can only be processed after the actual '
+            'payer’s identity has been verified.'])
+        self.assertEqual(self._submit(page), ('1', '2', '3'))
+        confirm.click.assert_called_once()
+        page.wait_for_selector.assert_called_with('.odrComp', timeout=60000)
+
+    def test_warning_constant_matches_case_insensitively(self):
+        page, confirm = self._make_page([MESSAGE_REFUND_DEPOSITOR.upper()])
+        self.assertEqual(self._submit(page), ('1', '2', '3'))
+        confirm.click.assert_called_once()
+
+    def test_error_after_warning_raises(self):
+        page, _ = self._make_page([MESSAGE_REFUND_DEPOSITOR, 'Some error'])
+        with self.assertRaises(PurchaseOrderError) as ctx:
+            self._submit(page)
+        self.assertIn('Some error', str(ctx.exception))
+
+    def test_other_message_raises(self):
+        page, confirm = self._make_page(['Some error'])
+        with self.assertRaises(PurchaseOrderError):
+            self._submit(page)
+        confirm.click.assert_not_called()
+
+    def test_no_message_proceeds(self):
+        page, confirm = self._make_page([])
+        self.assertEqual(self._submit(page), ('1', '2', '3'))
+        confirm.click.assert_not_called()
