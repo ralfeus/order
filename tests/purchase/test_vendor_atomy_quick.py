@@ -833,6 +833,34 @@ class TestAtomyQuickLoginVisaPopup(BaseTestCase):
         self._login(page)
         page.goto.assert_called_with(f'{URL_BASE}/main')
 
+    VISA_MESSAGE_EN = (
+        "Your stay visa and period have expired, so your status has been "
+        "converted to consumer.")
+
+    def test_visa_popup_is_detected_by_both_messages(self):
+        """The popup is shown either in Korean or in English. Both texts must
+        be looked for by the login race and by the popup locator."""
+        page, _ = self._make_page_mock(['visa', 'form_gone'])
+        self._login(page)
+        raced = page.wait_for_function.call_args_list[0].kwargs['arg']
+        selector = next(c.args[0] for c in page.locator.call_args_list
+                        if 'layer-box' in c.args[0])
+        for shown in ("비자갱신 안내", self.VISA_MESSAGE_EN):
+            with self.subTest(shown=shown):
+                matching = [m for m in raced if m in shown]
+                self.assertEqual(len(matching), 1)
+                self.assertIn(matching[0], selector)
+
+    def test_visa_message_in_generic_alert_proceeds(self):
+        for shown in ("비자갱신 안내", self.VISA_MESSAGE_EN,
+                      "\n Your stay visa  and\n period have expired, so ..."):
+            with self.subTest(shown=shown):
+                page, _ = self._make_page_mock(['alert'], shown)
+                with self.assertLogs(level='WARNING') as logs:
+                    self._login(page)
+                self.assertTrue(any('visa' in l.lower() for l in logs.output))
+                page.goto.assert_called_with(f'{URL_BASE}/main')
+
     def test_visa_popup_closed_and_login_progresses_no_navigation(self):
         page, _ = self._make_page_mock(['visa', 'form_gone'])
         self._login(page)

@@ -49,7 +49,11 @@ AFFILIATED_BRANCH_PATTERN = re.compile(
     r"Please pu?r?chase (.+?) at your? affiliated branch")
 MESSAGE_INACTIVE = "12개월 무실적 회원으로 일괄정리 대상자입니다. 상품 구매시 대상자에서 제외 됩니다."
 MESSAGE_REGISTRATION_NEEDED = "수당발생 안내"
-MESSAGE_VISA_RENEWAL = "비자갱신 안내"
+# The visa expiration notice, shown either in Korean (title) or in English (body)
+MESSAGES_VISA_EXPIRED = (
+    "비자갱신 안내",
+    "Your stay visa and period have expired",
+)
 # Non-blocking warning shown on submitting an order paid via virtual account
 MESSAGE_REFUND_DEPOSITOR = "as a general rule, payments made via virtual account must be in the name of the person who placed the order"
 LOGIN_ATTEMPTS = 3
@@ -331,6 +335,11 @@ def close_notices(page: Page, logger: logging.Logger=logging.root):
         if not closed:
             break
 
+def is_visa_message(text: str) -> bool:
+    """Returns whether the text is the visa expiration notice."""
+    normalized = ' '.join(text.split()).lower()
+    return any(message.lower() in normalized for message in MESSAGES_VISA_EXPIRED)
+
 def handle_login_alert(user, page: Page, logger: logging.Logger=logging.root):
     sleep(1)
     message = page.locator('div#layer_alert, div#lyr_login_allowance').first.text_content() or ''
@@ -339,6 +348,10 @@ def handle_login_alert(user, page: Page, logger: logging.Logger=logging.root):
         # try_click(
         #     page.locator('button[layer-role="confirm-button"]'),
         #     lambda: page.wait_for_selector('div#layer_alert', state='detached'))
+    elif is_visa_message(message):
+        logger.warning(
+            "Visa of %s has expired, the account is converted to consumer. "
+            "Can proceed", user.username)
     elif MESSAGE_REGISTRATION_NEEDED in message:
         logger.warning("The account needs additional registration. Can proceed")
         raise AtomyLoginError(username=user.username, message=message)
@@ -756,22 +769,27 @@ class AtomyQuick(PurchaseOrderVendorBase):
         # Use specific login-alert IDs to avoid matching promotional/next-page popups.
         # div#layer_alert   → wrong credentials / inactive account
         # div#lyr_login_allowance → registration required
-        # div.layer-box with visa title → visa expired, account became consumer
-        visa_box = page.locator(
-            f'div.layer-box:has(h3.title:has-text("{MESSAGE_VISA_RENEWAL}"))')
+        # div.layer-box with visa message → visa expired, account became consumer
+        visa_box = page.locator(', '.join(
+            f'div.layer-box:has-text("{message}"):visible'
+            for message in MESSAGES_VISA_EXPIRED))
         for _ in range(LOGIN_ATTEMPTS):
             triggered = page.wait_for_function(
-                """(visaTitle) => {
+                """(visaMessages) => {
                     const form  = document.querySelector('div.login_form');
                     if (!form || form.offsetParent === null) return 'form_gone';
                     const alert = document.querySelector('div#layer_alert, div#lyr_login_allowance');
                     if (alert && alert.getBoundingClientRect().height > 0) return 'alert';
                     const visa = Array.from(document.querySelectorAll('div.layer-box'))
-                        .find(box => box.querySelector('h3.title')?.textContent.includes(visaTitle));
-                    if (visa && visa.getBoundingClientRect().height > 0) return 'visa';
+                        .filter(box => box.getBoundingClientRect().height > 0)
+                        .some(box => {
+                            const text = box.textContent.replace(/\\s+/g, ' ').toLowerCase();
+                            return visaMessages.some(m => text.includes(m.toLowerCase()));
+                        });
+                    if (visa) return 'visa';
                     return false;
                 }""",
-                arg=MESSAGE_VISA_RENEWAL,
+                arg=list(MESSAGES_VISA_EXPIRED),
                 timeout=30000
             ).json_value()
             if triggered != 'visa':
@@ -793,7 +811,7 @@ class AtomyQuick(PurchaseOrderVendorBase):
         else:
             raise AtomyLoginError(
                 username=purchase_order.customer.username,
-                message=f"{MESSAGE_VISA_RENEWAL} keeps appearing")
+                message="Visa expiration notice keeps appearing")
         if triggered == 'alert':
             handle_login_alert(purchase_order.customer, page, self._logger)
             page.locator('div.login_form').wait_for(state='detached', timeout=10000)
