@@ -3,7 +3,10 @@ using quick order"""
 from __future__ import annotations
 
 from functools import reduce
+import fcntl
 import os
+from random import uniform
+import shutil
 from time import sleep
 from typing import Any, Optional
 
@@ -18,8 +21,8 @@ import json
 import logging
 from pytz import timezone
 import re
-from playwright.sync_api import Locator, Page, expect, sync_playwright
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from patchright.sync_api import Locator, Page, expect, sync_playwright
+from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from app import db
 from common.exceptions import (
@@ -40,13 +43,18 @@ ERROR_ADDRESS_EXISTS = "The same shipping address is already registered."
 ERROR_OUT_OF_STOCK = "해당 상품코드의 상품은 품절로 주문이 불가능합니다"
 ERROR_SHIPPING_INFO = "Shipping information does not exist."
 PRODUCTS_ADDED_TO_CART = 'The product has been added.'
-ERROR_AFFILIATED_BRANCH = "at you affiliated branch"
+# Product can be purchased only at the customer's affiliated branch.
+# Atomy has spelled it both "puchase ... at you" and "purchase ... at your"
+AFFILIATED_BRANCH_PATTERN = re.compile(
+    r"Please pu?r?chase (.+?) at your? affiliated branch")
 MESSAGE_INACTIVE = "12개월 무실적 회원으로 일괄정리 대상자입니다. 상품 구매시 대상자에서 제외 됩니다."
 MESSAGE_REGISTRATION_NEEDED = "수당발생 안내"
 MESSAGE_VISA_RENEWAL = "비자갱신 안내"
 # Non-blocking warning shown on submitting an order paid via virtual account
 MESSAGE_REFUND_DEPOSITOR = "as a general rule, payments made via virtual account must be in the name of the person who placed the order"
 LOGIN_ATTEMPTS = 3
+TURNSTILE_CLICK_MAX_DELAY = 5.0
+CHROMIUM_SINGLETON_FILES = ('SingletonLock', 'SingletonCookie', 'SingletonSocket')
 
 ORDER_STATUSES = {
     "Order Placed": PurchaseOrderStatus.posted,
@@ -58,12 +66,44 @@ ORDER_STATUSES = {
     "Cancel Order": PurchaseOrderStatus.cancelled,
 }
 
+class AffiliatedBranchError(PurchaseOrderError):
+    """The order form refused a product that may be purchased only at the
+    customer's affiliated branch. The PO is to be retried without it."""
+    def __init__(self, po, vendor, product_name: str, message: str):
+        super().__init__(po, vendor, message, retry=True, screenshot=True)
+        self.product_name = product_name
+
+def remove_stale_profile_singletons(profile_dir: str) -> list[str]:
+    """Remove Chromium's profile lock files left by an unclean browser exit.
+
+    The caller must hold the per-profile app lock. Profiles live on a
+    persistent volume, while Chromium stores the container hostname and PID in
+    SingletonLock. After the container is recreated those are stale and
+    Chromium refuses to launch until the files are removed.
+    """
+    removed = []
+    for filename in CHROMIUM_SINGLETON_FILES:
+        path = os.path.join(profile_dir, filename)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            continue
+        removed.append(filename)
+    return removed
+
 def remove_popup(object: Locator, logger: logging.Logger=logging.root):
         popup = object.page.locator('[layer-role="close-button"]')
         sleep(.5)
         if popup.count() > 0:
             logger.debug("Closing unexpected popup")
-            popup.click()
+            try:
+                popup.click(timeout=3000)
+            except Exception as ex:
+                logger.debug("Couldn't click the popup close button: %s", ex)
+                try:
+                    popup.first.evaluate("e => e.click()", timeout=2000)
+                except Exception as inner_ex:
+                    logger.debug("Couldn't close the popup at all: %s", inner_ex)
 
 def select_address(page: Page, address_element: Locator, logger: logging.Logger=logging.root):
     logger.debug("Choosing the address. Expect the address list to be closed")
@@ -110,7 +150,7 @@ def try_click(object: Locator, execute_criteria, retries=3, check_popups: bool=T
         except Exception as e:
             if 'intercepts pointer events' in str(e):
                 logger.debug("Click intercepted by another element.")
-                object.page.locator('button[layer-role="close-button"]').click()
+                remove_popup(object, logger)
             else:
                 logger.debug(str(e))
             exception = e
@@ -204,6 +244,93 @@ def ensure_address_set(page, address_element, address, logger):
         select_address(page, address_element, logger)
         sleep(2)
 
+def is_login_enabled(page: Page) -> bool:
+    """Returns whether the login submit button is enabled."""
+    try:
+        return bool(page.evaluate(
+            "() => !document.querySelector('.login_btn button')?.disabled"))
+    except Exception:
+        return False
+
+def solve_turnstile(page: Page, logger: logging.Logger=logging.root) -> bool:
+    """Waits for the Cloudflare Turnstile challenge of the login form to be
+    solved. The challenge is rendered in a cross-origin iframe, so its
+    checkbox is clicked through that frame. Returns whether the login button
+    became enabled."""
+    for _ in range(15):
+        if is_login_enabled(page):
+            return True
+        sleep(.2)
+    logger.info("Cloudflare Turnstile challenge is shown, solving it")
+    for attempt in range(3):
+        delay = uniform(0, TURNSTILE_CLICK_MAX_DELAY)
+        logger.debug("Waiting %.1fs before clicking Turnstile checkbox", delay)
+        sleep(delay)
+        if is_login_enabled(page):
+            logger.info("Cloudflare Turnstile challenge solved")
+            return True
+        clicked = False
+        for frame in page.frames:
+            if 'challenges.cloudflare.com' not in frame.url:
+                continue
+            try:
+                # The checkbox may appear in the frame a bit after the frame
+                # itself, so let the click wait for it.
+                frame.locator(
+                    'input[type="checkbox"], label, #challenge-stage'
+                ).first.click(timeout=5000)
+                clicked = True
+                logger.debug("Clicked Turnstile checkbox (attempt %s)", attempt + 1)
+                break
+            except Exception as ex:
+                logger.debug("Couldn't click Turnstile checkbox: %s", ex)
+        if not clicked:
+            try:
+                widget = page.locator(
+                    'iframe[src*="challenges.cloudflare.com"]').first
+                box = widget.bounding_box()
+                if box:
+                    page.mouse.click(box['x'] + 30, box['y'] + box['height'] / 2)
+                    clicked = True
+                    logger.debug("Clicked Turnstile widget by coordinates")
+            except Exception as ex:
+                logger.debug("Couldn't click Turnstile widget: %s", ex)
+        for _ in range(30):
+            if is_login_enabled(page):
+                logger.info("Cloudflare Turnstile challenge solved")
+                return True
+            sleep(.5)
+    return False
+
+def close_notices(page: Page, logger: logging.Logger=logging.root):
+    """Closes notice layers (PV status, promotions) blocking the page."""
+    selectors = (
+        'a.arr[name="setDayPrimeSolutionCookieBtn"]',
+        'div.layer-wrap button.layer-close',
+        'div.layer-wrap button[layer-role="close-button"]',
+    )
+    for _ in range(5):
+        closed = False
+        for selector in selectors:
+            for notice in page.locator(selector).all():
+                try:
+                    if not notice.is_visible():
+                        continue
+                    try:
+                        notice.click(timeout=2000)
+                    except Exception:
+                        # Some notice carousels never stop animating and
+                        # locator.click() waits for stability forever.
+                        # The timeout also bounds stale locators after the
+                        # previous notice was closed.
+                        notice.evaluate("e => e.click()", timeout=2000)
+                    logger.debug("Closed notice with %s", selector)
+                    closed = True
+                except Exception as ex:
+                    logger.debug("Couldn't close notice %s: %s", selector, ex)
+        if not closed:
+            break
+
 def handle_login_alert(user, page: Page, logger: logging.Logger=logging.root):
     sleep(1)
     message = page.locator('div#layer_alert, div#lyr_login_allowance').first.text_content() or ''
@@ -229,14 +356,65 @@ def get_receiver_name(purchase_order: PurchaseOrder, template: str) -> str:
     }
     return template.format(**parts)
 
-def update_address(address_element: Locator, name: str, address: Address, 
-                   logger: logging.Logger) -> Locator:
+def confirm_password_if_required(
+        page: Page, password: str,
+        logger: logging.Logger = logging.root) -> bool:
+    """Confirms the account password when Atomy asks to reconfirm it before
+    editing personal information. Returns whether confirmation was required."""
+    password_input = page.locator('#pwd')
+    try:
+        if not password_input.is_visible():
+            return False
+    except Exception:
+        return False
+    logger.info("Password confirmation is requested, entering the password")
+    password_input.fill(password)
+    password_input.dispatch_event('keyup')
+    confirm_button = page.locator('#checkInfoConfirm')
+    expect(confirm_button).to_be_enabled(timeout=5000)
+    confirm_button.click(timeout=10000)
+    expect(password_input).to_be_hidden(timeout=10000)
+    logger.debug("Password confirmed")
+    return True
+
+def wait_for_address_form_closed(
+        page: Page, edit_window: Locator, password: str,
+        logger: logging.Logger, timeout: float = 10) -> None:
+    """Waits for the address edit form to close, confirming the password if
+    Atomy asks for it when saving the address."""
+    password_confirmed = False
+    for _ in range(int(timeout / .2)):
+        if not password_confirmed and confirm_password_if_required(
+                page, password, logger):
+            password_confirmed = True
+        try:
+            if not edit_window.is_visible():
+                return
+        except Exception:
+            return
+        sleep(.2)
+    raise PlaywrightTimeoutError("The address form was not closed")
+
+def masked_text_pattern(text: str) -> re.Pattern[str]:
+    """Returns a pattern matching the text as Atomy displays it: either in full
+    or with any characters masked by asterisks (Irina 0527 -> Iri****527)."""
+    chars = ''.join(rf'(?:{re.escape(c)}|\*)' for c in text.strip())
+    return re.compile(rf'^\s*{chars}\s*$')
+
+def update_address(address_element: Locator, name: str, address: Address,
+                   password: str, logger: logging.Logger) -> Locator:
     logger.debug("Updating address name to %s", name)
     logger.debug("Finding the address edit button and clicking it")
-    edit_window = address_element.page.locator('#lyr_pay_addr_add')
-    try_click(address_element.locator('button[data-owns="lyr_pay_addr_edit"]'),
-              lambda: expect(edit_window).to_be_visible())
+    page = address_element.page
+    edit_window = page.locator('#lyr_pay_addr_add')
+    try_click(
+        address_element.locator('button[data-owns="lyr_pay_addr_edit"]'),
+        lambda: page.wait_for_selector(
+            '#pwd:visible, #lyr_pay_addr_add:visible', timeout=5000))
+    confirm_password_if_required(page, password, logger)
+    expect(edit_window).to_be_visible(timeout=10000)
     is_name_changed = False
+    new_address_element: Optional[Locator] = None
     try:
         logger.debug("Filling the address name")
         fill(edit_window.locator('#dlvpNm'), name)
@@ -250,8 +428,11 @@ def update_address(address_element: Locator, name: str, address: Address,
         logger.error("The detailed address is missing. Adding...")
         fill(edit_window.locator('#dtlAddr'), address.address_2)
         edit_window.locator('#dtlAddr').dispatch_event('keyup')          
-    try_click(submit_button, 
-              lambda: expect(edit_window).not_to_be_attached(), check_popups=False)
+    try_click(
+        submit_button,
+        lambda: wait_for_address_form_closed(
+            page, edit_window, password, logger),
+        check_popups=False)
     logger.debug("Address form submitted. Expecting the address list to be shown again")
     if is_name_changed:
         for _ in range(5):
@@ -260,7 +441,8 @@ def update_address(address_element: Locator, name: str, address: Address,
                 new_address_element = find_existing_address(address_element.page, address)
                 if new_address_element is None:
                     raise Exception("The updated address is not found in the address list")
-                expect(new_address_element.locator('dt>b')).to_have_text(name, timeout=5000)
+                expect(new_address_element.locator('dt>b')).to_have_text(
+                    masked_text_pattern(name), timeout=5000)
                 break
             except Exception as e:
                 logger.warning("The address name is not updated yet. Retrying...")
@@ -270,11 +452,11 @@ def update_address(address_element: Locator, name: str, address: Address,
 
 def verify_address_set(page: Page, address: Address, logger: logging.Logger):
     try:
-        address_element = page.evaluate("$('.address-base').css('display')")
-        cartGroup = page.evaluate('() => new Promise(r => overpass.require.load(["__CARTGROUP__"], r))')
-        deliForm = page.evaluate('() => new Promise(r => overpass.require.load(["__SHEET__"], r)).then(sheet => sheet.data.deliForm)')
-        myCenter = page.evaluate('() =>  new Promise(r => overpass.require.load(["/common/const"], r)).then(c => c.VD_VEND_DELI_FORM_CD_MY_CENTER)')
-        mbrInfo = page.evaluate('() => new Promise(r => overpass.require.load(["mbrInfo"], r))')
+        address_element = page.evaluate("$('.address-base').css('display')", isolated_context=False)
+        cartGroup = page.evaluate('() => new Promise(r => overpass.require.load(["__CARTGROUP__"], r))', isolated_context=False)
+        deliForm = page.evaluate('() => new Promise(r => overpass.require.load(["__SHEET__"], r)).then(sheet => sheet.data.deliForm)', isolated_context=False)
+        myCenter = page.evaluate('() =>  new Promise(r => overpass.require.load(["/common/const"], r)).then(c => c.VD_VEND_DELI_FORM_CD_MY_CENTER)', isolated_context=False)
+        mbrInfo = page.evaluate('() => new Promise(r => overpass.require.load(["mbrInfo"], r))', isolated_context=False)
         assert address_element != 'none', "The address block is not shown"
         dlvpCartGroupList = cartGroup.get('dlvpCartGroupList', [])
         deliPriceLists = [ l.get('deliPriceList', []) for l in dlvpCartGroupList ]
@@ -333,10 +515,13 @@ class AtomyQuick(PurchaseOrderVendorBase):
         _data_path = self.__config.get('DATA_PATH', '/app/data')
         if not os.path.isabs(_data_path):
             _data_path = os.path.join(os.getcwd(), _data_path)
+        self.__profile_path = os.path.join(_data_path, 'browser_profiles')
         self.__screenshots_path = os.path.join(_data_path, 'po')
         os.makedirs(self.__screenshots_path, exist_ok=True)
         self.__video_path = os.path.join(_data_path, 'po', 'video')
         self._retries = 3
+        # PO ID -> names of products to be purchased at an affiliated branch
+        self.__branch_only_products: dict[str, set[str]] = {}
 
     def __str__(self):
         return "Atomy - Quick order"
@@ -365,30 +550,85 @@ class AtomyQuick(PurchaseOrderVendorBase):
         #     return purchase_order, {}
         self.__purchase_order = purchase_order
         self._logger.debug("Initializing playwright")
+        lock_file = None
         with sync_playwright() as p:
-            if self.__config.get('BROWSER_URL'):
-                self._logger.debug("Connecting to the browser")
-                try:
-                    browser = p.chromium.connect(self.__config['BROWSER_URL'])
-                except Exception as e:
-                    self._logger.error("Failed to connect to the browser via `connect`. Try connecting via CDP.")
-                    browser = p.chromium.connect_over_cdp(self.__config['BROWSER_URL'])
-            else:
-                self._logger.debug("Starting the browser")
-                browser = p.chromium.launch(
-                    headless=self.__config.get('HEADLESS', True),
-                    proxy={
-                        "server": f"socks5://{self.__config['SOCKS5_PROXY']}"
-                    } if self.__config.get('SOCKS5_PROXY') else None)
             record_video = self.__config.get('PO_RECORD_VIDEO', False)
             if record_video:
                 os.makedirs(self.__video_path, exist_ok=True)
-            context = browser.new_context(
-                record_video_dir=self.__video_path if record_video else None
-            )
-            page = context.new_page()
+            browser: Any = None
+            context: Any = None
             try:
-                page.set_viewport_size({"width": 1420, "height": 1080})
+                if self.__config.get('BROWSER_URL'):
+                    self._logger.debug("Connecting to the browser")
+                    try:
+                        browser = p.chromium.connect(self.__config['BROWSER_URL'])
+                    except Exception:
+                        self._logger.error(
+                            "Failed to connect to the browser via `connect`. "
+                            "Try connecting via CDP.", exc_info=True)
+                        browser = p.chromium.connect_over_cdp(self.__config['BROWSER_URL'])
+                    context = browser.new_context(
+                        no_viewport=True,
+                        record_video_dir=self.__video_path if record_video else None,
+                        record_video_size={"width": 1420, "height": 1080} if record_video else None,
+                    )
+                else:
+                    self._logger.debug("Starting the browser")
+                    username = str(purchase_order.customer.username)
+                    profile_dir = os.path.join(self.__profile_path, username)
+                    os.makedirs(profile_dir, exist_ok=True)
+                    lock_file = open(
+                        os.path.join(self.__profile_path, f"{username}.lock"), 'w')
+                    fcntl.flock(lock_file, fcntl.LOCK_EX)
+                    removed = remove_stale_profile_singletons(profile_dir)
+                    if removed:
+                        self._logger.debug(
+                            "Removed stale Chromium profile locks for %s: %s",
+                            username, ", ".join(removed))
+                    channel = self.__config.get('BROWSER_CHANNEL') or 'chrome'
+                    launch_args = dict(
+                        user_data_dir=profile_dir,
+                        headless=False,
+                        no_viewport=True,
+                        proxy={
+                            "server": f"socks5://{self.__config['SOCKS5_PROXY']}"
+                        } if self.__config.get('SOCKS5_PROXY') else None,
+                        record_video_dir=self.__video_path if record_video else None,
+                        record_video_size={"width": 1420, "height": 1080} if record_video else None,
+                    )
+                    try:
+                        context = p.chromium.launch_persistent_context(
+                            channel=channel, **launch_args)
+                    except Exception as channel_ex:
+                        # On Linux arm64 branded Google Chrome is unavailable and
+                        # only Patchright's bundled Chromium is installed.
+                        error = str(channel_ex)
+                        if channel != 'chrome' or not (
+                                'not found' in error or "doesn't exist" in error):
+                            raise
+                        self._logger.warning(
+                            "Google Chrome is not available (%s). "
+                            "Falling back to bundled Chromium.", error)
+                        context = p.chromium.launch_persistent_context(**launch_args)
+                page = context.pages[0] if context.pages else context.new_page()
+            except Exception:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception as close_ex:
+                        self._logger.warning(
+                            "Failed to close the browser context: %s", close_ex)
+                elif browser is not None:
+                    try:
+                        browser.close()
+                    except Exception as close_ex:
+                        self._logger.warning(
+                            "Failed to close the browser: %s", close_ex)
+                if lock_file is not None:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                    lock_file.close()
+                raise
+            try:
 
                 self.__login(page, purchase_order)
                 self.__init_quick_order(page)
@@ -425,7 +665,13 @@ class AtomyQuick(PurchaseOrderVendorBase):
                         page.screenshot(path=f'{self.__screenshots_path}/failed-{purchase_order.id}.png', full_page=True, timeout=5000)
                     except Exception as screenshot_ex:
                         self._logger.warning("Failed to take screenshot: %s", screenshot_ex)
-                if ex.retry and self._retries > 0:
+                if isinstance(ex, AffiliatedBranchError):
+                    # Doesn't consume retries: each such retry skips one more
+                    # product and a repeated product fails the PO
+                    self._logger.warning(
+                        "Retrying %s without '%s'", purchase_order.id,
+                        ex.product_name)
+                elif ex.retry and self._retries > 0:
                     self._retries -= 1
                     self._logger.warning("Retrying %s", purchase_order.id)
                 else:
@@ -439,17 +685,36 @@ class AtomyQuick(PurchaseOrderVendorBase):
                 raise ex
             finally:
                 video = page.video if record_video else None
-                context.close()
+                try:
+                    context.close()
+                except Exception as close_ex:
+                    self._logger.warning("Failed to close the browser context: %s", close_ex)
                 if video:
                     try:
                         target = os.path.join(
                             self.__video_path, f'{purchase_order.id}.webm'
                         )
-                        video.save_as(target)
+                        try:
+                            video.save_as(target)
+                        except Exception as save_ex:
+                            # Persistent-context videos are finalized on disk
+                            # when the context closes; save_as() may fail with
+                            # TargetClosedError after that.
+                            source = video.path()
+                            if not os.path.exists(source):
+                                raise save_ex
+                            shutil.move(source, target)
                         self._logger.info("Video saved to %s", target)
                     except Exception as video_ex:
                         self._logger.warning("Failed to save video: %s", video_ex)
-                browser.close()
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception as close_ex:
+                        self._logger.warning("Failed to close the browser: %s", close_ex)
+                if lock_file is not None:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                    lock_file.close()
 
         # Only way to reach here is the retry is needed
         return self.post_purchase_order(purchase_order)
@@ -457,8 +722,19 @@ class AtomyQuick(PurchaseOrderVendorBase):
     def __login(self, page: Page, purchase_order: PurchaseOrder):
         self._logger.info("Logging in as %s", purchase_order.customer.username)
         page.goto(f"{URL_BASE}/login")
-        # Wait for the login form to be fully rendered before interacting
-        page.locator("div.login_form").wait_for(state="visible")
+        # Wait for the login form to be fully rendered before interacting.
+        # A persistent profile may still be authenticated: then the login form
+        # never appears and the site redirects to the main page.
+        try:
+            page.locator("div.login_form").wait_for(state="visible", timeout=10000)
+        except PlaywrightTimeoutError:
+            self._logger.info(
+                "Login form is not shown, the profile is already logged in")
+            if not page.url.startswith(f"{URL_BASE}/main"):
+                page.goto(f"{URL_BASE}/main")
+            page.wait_for_load_state()
+            self._logger.debug("Logged in as %s", purchase_order.customer.username)
+            return
         # Dismiss any promotional popup that might intercept the login button click
         close_btn = page.locator('button[layer-role="close-button"]')
         if close_btn.count() > 0:
@@ -468,6 +744,10 @@ class AtomyQuick(PurchaseOrderVendorBase):
                 pass
         page.fill("#login_id", str(purchase_order.customer.username))
         page.fill("#login_pw", str(purchase_order.customer.password))
+        if not solve_turnstile(page, self._logger):
+            raise AtomyLoginError(
+                username=purchase_order.customer.username,
+                message="Cloudflare Turnstile challenge is not solved")
         page.click(".login_btn button")
         # Race: resolve when alert appears OR login form disappears.
         # Returns 'alert', 'visa' or 'form_gone' so we know which condition
@@ -518,25 +798,37 @@ class AtomyQuick(PurchaseOrderVendorBase):
             handle_login_alert(purchase_order.customer, page, self._logger)
             page.locator('div.login_form').wait_for(state='detached', timeout=10000)
         page.wait_for_load_state()
+        if not page.url.startswith(f"{URL_BASE}/main"):
+            self._logger.debug(
+                "Post-login page is %s, navigating to the main page", page.url)
+            page.goto(f"{URL_BASE}/main")
+            page.wait_for_load_state()
         self._logger.debug("Logged in as %s", purchase_order.customer.username)
 
     def __init_quick_order(self, page):
         """Initializes the quick order. Doesn't return anything but essential
         for order creation"""
-        if page.locator('a[name="setDayPrimeSolutionCookieBtn"]').count() > 0:
-            self._logger.info("Closing notice")
-            page.locator('a.arr[name="setDayPrimeSolutionCookieBtn"]').click()
+        self._logger.info("Closing notices")
+        close_notices(page, self._logger)
         self._logger.info('Changing language')
-        page.locator('button.lang').wait_for(state='visible', timeout=5000)
-        page.evaluate('overpass.util.setLanguage("en");')
-        page.wait_for_load_state("networkidle")
+        page.locator('button.lang:visible').first.wait_for(state='visible', timeout=10000)
+        page.evaluate('overpass.util.setLanguage("en");', isolated_context=False)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except PlaywrightTimeoutError:
+            self._logger.debug(
+                "The page didn't become network idle after changing language")
+        # Switching the language reloads the page and re-opens the notices
+        close_notices(page, self._logger)
         # try:
         #     page.locator('button[layer-role="close-button"]').click()
         # except Exception as e:
         #     pass  # No popup to close
         self._logger.info('Opening Quick Order')
         try_click(page.locator('a[href^="javascript:overpass.cart.regist"]'),
-                  lambda: page.wait_for_load_state())
+                  lambda: page.wait_for_url(f"{URL_BASE}/order/sheet*", timeout=30000),
+                  logger=self._logger)
+        page.wait_for_load_state()
         if page.locator(f'//p[@layer-role="message" and text() = "{ERROR_BAD_ACCOUNT}"]').count() > 0:
             raise PurchaseOrderError(self.__purchase_order, self, ERROR_BAD_ACCOUNT)
         
@@ -565,7 +857,7 @@ class AtomyQuick(PurchaseOrderVendorBase):
             logger=self._logger)
         message = page.locator('//p[@layer-role="message"]').all_text_contents()
         affiliated_branch_errors = [
-            m for m in message if ERROR_AFFILIATED_BRANCH in m
+            m for m in message if AFFILIATED_BRANCH_PATTERN.search(m)
         ]
         if affiliated_branch_errors:
             try_click(
@@ -574,10 +866,7 @@ class AtomyQuick(PurchaseOrderVendorBase):
                 check_popups=False, logger=self._logger)
             removed_products = {}
             for error_msg in affiliated_branch_errors:
-                match = re.search(
-                    r"Please p(?:u|ur)chase (.+?) at you?r? affiliated branch",
-                    error_msg
-                )
+                match = AFFILIATED_BRANCH_PATTERN.search(error_msg)
                 if match:
                     product_id = self.__remove_cart_item_by_name(page, match.group(1))
                     if product_id:
@@ -686,6 +975,7 @@ class AtomyQuick(PurchaseOrderVendorBase):
             )
         # Register the cart with the products to be ordered
         cart_unavailable = self.__register_cart(page)
+        self.__check_affiliated_branch_notice(page)
         for product_id, reason in cart_unavailable.items():
             matched = next(
                 (t for t in ordered_products if t[0].product_id.zfill(6) == product_id),
@@ -699,6 +989,42 @@ class AtomyQuick(PurchaseOrderVendorBase):
                     "Couldn't match cart item %s to an ordered product", product_id
                 )
         return ordered_products, unavailable_products
+
+    def __check_affiliated_branch_notice(self, page: Page):
+        """After the cart registration the order form may show a (non-modal)
+        notice that a product can be purchased only at the affiliated branch.
+        Remembers the product and requests the PO retry, in which the product
+        is skipped as unavailable"""
+        notice = page.get_by_text(AFFILIATED_BRANCH_PATTERN).filter(visible=True)
+        page.locator('#psn-txt_1_0').or_(notice).first.wait_for(
+            state='visible', timeout=30000)
+        if notice.count() == 0:
+            return
+        message = (notice.first.text_content() or '').strip()
+        product_name = AFFILIATED_BRANCH_PATTERN.search(message).group(1).strip() #type: ignore
+        skipped = self.__branch_only_products.setdefault(
+            self.__purchase_order.id, set())
+        if product_name in skipped:
+            raise PurchaseOrderError(self.__purchase_order, self,
+                f"'{product_name}' is still in the order after being skipped: "
+                f"{message}", screenshot=True)
+        skipped.add(product_name)
+        self._logger.warning(
+            "'%s' can be purchased only at the affiliated branch", product_name)
+        raise AffiliatedBranchError(
+            self.__purchase_order, self, product_name, message)
+
+    def __ensure_not_branch_only(self, product_id: str,
+                                 product_info: dict[str, Any], item_text: str):
+        """Raises ProductNotAvailableError if the product was reported earlier
+        as purchasable only at the affiliated branch"""
+        candidates = [str(v).lower() for v in product_info.values()
+                      if isinstance(v, str)] + [item_text.lower()]
+        for name in self.__branch_only_products.get(
+                self.__purchase_order.id, set()):
+            if any(name.lower() in c for c in candidates):
+                raise ProductNotAvailableError(product_id,
+                    f"Please purchase {name} at your affiliated branch")
 
     def __get_product_by_id(self, page: Page, product_id):
         '''Gets a product or a specific product option by its ID'''
@@ -730,6 +1056,8 @@ class AtomyQuick(PurchaseOrderVendorBase):
                     "The result has too many products, probably not loaded properly")
         product_info_attr = product.get_attribute('data-goodsinfo')
         product_info = json.loads(product_info_attr) #type: ignore
+        self.__ensure_not_branch_only(product_id, product_info,
+            page.locator('.lyr-pay-gds__item').first.text_content() or '')
         button = page.locator('button[cart-role="btn-solo"]')
         if button.count() > 0: 
             # There are no options
@@ -951,10 +1279,11 @@ class AtomyQuick(PurchaseOrderVendorBase):
                 self._logger.debug("No address found, creating:")
                 self._logger.debug(address.to_dict())
                 address_element = create_address(page, address, phone)
-            address_element = update_address(address_element, 
-                name=get_receiver_name(self.__purchase_order, 
+            address_element = update_address(address_element,
+                name=get_receiver_name(self.__purchase_order,
                     self.__config.get("ATOMY_RECEIVER_NAME_FORMAT", "{company} {id1}")),
                 address=address,
+                password=self.__purchase_order.customer.password,
                 logger=self._logger)
             self._logger.debug("Selecting the address")
             select_address(page, address_element, self._logger)
