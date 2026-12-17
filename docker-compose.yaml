@@ -8,6 +8,8 @@ volumes:
   # web and celery containers
   order-logs:
   om-2-logs:
+  # Per-customer persistent Patchright browser profiles, shared by celery workers
+  order-browser-profiles:
 
 services:
   # neo4j:
@@ -132,32 +134,26 @@ services:
       - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
       - OM_LOG_DIR=/app/logs
 
-  browser:
-    image: mcr.microsoft.com/playwright:v1.58.0-noble
-    init: true
-    command: ["npx", "playwright@1.58.0", "run-server", "--port", "3333", "--host", "0.0.0.0"]
-    networks:
-      - order
-
   order-master-celery:
     build:
       context: .
       dockerfile: app/Dockerfile
     # depends_on:
     #   - rabbitmq
-    #   - browser
+    init: true
     restart: on-failure:5
+    shm_size: 1gb
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
-      - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
+      - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config.json
       - /Users/ralfeus/Projects/order/upload:/app/upload
       - order-logs:/app/logs
+      - order-browser-profiles:/app/data/browser_profiles
     environment:
       - CELERY=1
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=order
-      - BROWSER_URL=ws://browser:3333
       - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
       - OM_LOG_DIR=/app/logs
       - LOG_RETENTION_DAYS=365
@@ -190,17 +186,18 @@ services:
       dockerfile: app/Dockerfile
     depends_on:
       - rabbitmq
-      - browser
+    init: true
+    shm_size: 1gb
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
       - om-2-logs:/app/logs
+      - order-browser-profiles:/app/data/browser_profiles
     environment:
       - CELERY=1
       - OM_QUEUE_SERVER=rabbitmq
       - CELERY_QUEUE=om-2
-      - BROWSER_URL=ws://browser:3000
       - OM_LOG_DIR=/app/logs
       - LOG_RETENTION_DAYS=365
     networks:

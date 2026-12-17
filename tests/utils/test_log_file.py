@@ -328,3 +328,47 @@ class TestInitLogging(TestCase):
         init_logging(self._app())
         self.assertFalse(any(isinstance(h, DailyFileHandler)
                              for h in logging.getLogger().handlers))
+
+
+class TestLogDirDefault(TestCase):
+    ''' create_app defaults OM_LOG_DIR to /app/logs; env and config override it '''
+    class _Stop(Exception):
+        pass
+
+    def _log_dir(self, config_file='../tests/config-test.json', env=None):
+        import app as app_module
+        seen = {}
+
+        def capture(flask_app):
+            seen['dir'] = flask_app.config.get('OM_LOG_DIR')
+            raise self._Stop()
+
+        environ = {k: v for k, v in os.environ.items() if k != 'OM_LOG_DIR'}
+        environ.update(env or {})
+        with patch.dict(os.environ, environ, clear=True), \
+                patch.object(app_module, 'init_logging', capture), \
+                self.assertRaises(self._Stop):
+            app_module.create_app(config_file)
+        return seen['dir']
+
+    def _config_without_log_dir(self):
+        import json
+        path = os.path.join(os.path.dirname(__file__), '..', 'config-test.json')
+        with open(path, encoding='utf-8') as f:
+            config = json.load(f)
+        config.pop('OM_LOG_DIR', None)
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        self.addCleanup(os.unlink, tmp.name)
+        with tmp:
+            json.dump(config, tmp)
+        return tmp.name
+
+    def test_defaults_to_app_logs(self):
+        self.assertEqual(self._log_dir(self._config_without_log_dir()), '/app/logs')
+
+    def test_env_overrides_default(self):
+        self.assertEqual(self._log_dir(self._config_without_log_dir(),
+                                       env={'OM_LOG_DIR': '/elsewhere'}), '/elsewhere')
+
+    def test_config_empty_string_disables(self):
+        self.assertEqual(self._log_dir(), '')

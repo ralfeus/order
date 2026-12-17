@@ -1065,6 +1065,7 @@ async function update_grand_subtotal() {
 }
 
 function validate_subcustomer(sender) {
+    return;
     if (!parseInt($('#check_subcustomers').val())) {
         return;
     }

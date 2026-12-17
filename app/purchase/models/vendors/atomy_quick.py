@@ -55,7 +55,7 @@ MESSAGES_VISA_EXPIRED = (
     "Your stay visa and period have expired",
 )
 # Non-blocking warning shown on submitting an order paid via virtual account
-MESSAGE_REFUND_DEPOSITOR = "as a general rule, payments made via virtual account must be in the name of the person who placed the order"
+MESSAGE_REFUND_DEPOSITOR = "payments made via virtual account must be in the name of"
 LOGIN_ATTEMPTS = 3
 TURNSTILE_CLICK_MAX_DELAY = 5.0
 CHROMIUM_SINGLETON_FILES = ('SingletonLock', 'SingletonCookie', 'SingletonSocket')
@@ -335,10 +335,14 @@ def close_notices(page: Page, logger: logging.Logger=logging.root):
         if not closed:
             break
 
+def contains_message(text: str, message: str) -> bool:
+    """Returns whether the text contains the message, ignoring the case and
+    whitespace differences (line breaks, non-breaking spaces etc.)"""
+    return ' '.join(message.split()).lower() in ' '.join(text.split()).lower()
+
 def is_visa_message(text: str) -> bool:
     """Returns whether the text is the visa expiration notice."""
-    normalized = ' '.join(text.split()).lower()
-    return any(message.lower() in normalized for message in MESSAGES_VISA_EXPIRED)
+    return any(contains_message(text, message) for message in MESSAGES_VISA_EXPIRED)
 
 def handle_login_alert(user, page: Page, logger: logging.Logger=logging.root):
     sleep(1)
@@ -1381,30 +1385,42 @@ class AtomyQuick(PurchaseOrderVendorBase):
                 fill(page.locator('#cash-mth-taxes-txt_8'), company.email) # E-mail
             self._logger.debug("Tax information is set")
 
+    def __wait_for_submit_result(self, page: Page) -> Optional[str]:
+        """Waits until either the order is completed or a message is shown.
+
+        :returns: text of the message, None if the order is completed"""
+        message_selector = 'p[layer-role="message"]:visible'
+        page.wait_for_selector(
+            f'.odrComp:visible, {message_selector}', timeout=60000)
+        message = page.locator(message_selector)
+        if message.count() == 0:
+            return None
+        text = message.first.text_content() or "Unknown error"
+        # repr() reveals unusual whitespace preventing recognition
+        self._logger.debug("Message on submitting the order: %r", text)
+        return text
+
     def __submit_order(self, page: Page):
         # triage_error(ERROR_SHIPPING_INFO, page)
         self._logger.debug("Agreeing to terms")
         page.locator('label[for="fxd-agr_ck_2502000478"]').click()
         self._logger.debug("Submitting order")
         page.locator('button[sheet-role="pay-button"]').click()
-        message = page.locator('//p[@layer-role="message"]')
-        sleep(1)
-        if message.count() > 0 and \
-                MESSAGE_REFUND_DEPOSITOR in (message.text_content() or '').lower():
+        message = self.__wait_for_submit_result(page)
+        if message and contains_message(message, MESSAGE_REFUND_DEPOSITOR):
             self._logger.debug("Confirming refund depositor warning")
             confirm_button = page.locator('button[layer-role="confirm-button"]')
             try_click(confirm_button,
                       lambda: confirm_button.wait_for(state='detached', timeout=10000),
                       check_popups=False, logger=self._logger)
-            sleep(1)
-        if message.count() > 0:
+            message = self.__wait_for_submit_result(page)
+        if message:
             # Some error happened. As I don't know what exactly, retry the PO
-            triage_error(message.text_content() or '', page, self.__purchase_order)
-            self._logger.error("Couldn't submit the order: %s", message.text_content())
+            triage_error(message, page, self.__purchase_order)
+            self._logger.error("Couldn't submit the order: %s", message)
             raise PurchaseOrderError(self.__purchase_order, self,
-                message.text_content() or "Unknown error", screenshot=True, retry=True)
+                message, screenshot=True, retry=True)
 
-        page.wait_for_selector('.odrComp', timeout=60000)
         vendor_po = self.__get_order_details(page)
         self._logger.debug("Created order: %s", vendor_po)
         return (

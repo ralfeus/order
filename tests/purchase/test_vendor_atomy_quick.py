@@ -895,17 +895,27 @@ class TestAtomyQuickSubmitOrder(BaseTestCase):
     """__submit_order must confirm the refund-depositor warning and proceed,
     while still treating any other message as an error."""
 
-    MESSAGE_SELECTOR = '//p[@layer-role="message"]'
+    MESSAGE_SELECTOR = 'p[layer-role="message"]:visible'
+    RESULT_SELECTOR = f'.odrComp:visible, {MESSAGE_SELECTOR}'
     CONFIRM_SELECTOR = 'button[layer-role="confirm-button"]'
 
     def _make_page(self, messages: list[str]):
         """messages: texts of the message layers shown one after another.
-        Each confirm click dismisses the current one."""
+        Each one appears only while the page is waited for the submission
+        result. Each confirm click dismisses the current one."""
         page = MagicMock()
-        shown = list(messages)
+        pending = list(messages)
+        shown = []
+
+        def wait_for_selector(selector, **kwargs):
+            if 'layer-role="message"' in selector and pending and not shown:
+                shown.append(pending.pop(0))
+
+        page.wait_for_selector.side_effect = wait_for_selector
         message = MagicMock()
         message.count.side_effect = lambda: 1 if shown else 0
-        message.text_content.side_effect = lambda: shown[0] if shown else None
+        message.first.text_content.side_effect = \
+            lambda: shown[0] if shown else None
         confirm = MagicMock()
         confirm.page = page
         confirm.click.side_effect = lambda **kwargs: shown.pop(0)
@@ -938,7 +948,29 @@ class TestAtomyQuickSubmitOrder(BaseTestCase):
             'payer’s identity has been verified.'])
         self.assertEqual(self._submit(page), ('1', '2', '3'))
         confirm.click.assert_called_once()
-        page.wait_for_selector.assert_called_with('.odrComp', timeout=60000)
+        page.wait_for_selector.assert_called_with(
+            self.RESULT_SELECTOR, timeout=60000)
+
+    def test_warning_with_irregular_whitespace_is_confirmed(self):
+        for space in ('\u00a0', '\n', '  ', ' \r\n\t'):
+            with self.subTest(space=space):
+                page, confirm = self._make_page(
+                    [MESSAGE_REFUND_DEPOSITOR.replace(' ', space)])
+                self.assertEqual(self._submit(page), ('1', '2', '3'))
+                confirm.click.assert_called_once()
+
+    def test_repeated_warning_raises(self):
+        page, confirm = self._make_page([MESSAGE_REFUND_DEPOSITOR] * 2)
+        with self.assertRaises(PurchaseOrderError):
+            self._submit(page)
+        confirm.click.assert_called_once()
+
+    def test_no_result_times_out(self):
+        page, confirm = self._make_page([])
+        page.wait_for_selector.side_effect = PlaywrightTimeoutError('timeout')
+        with self.assertRaises(PlaywrightTimeoutError):
+            self._submit(page)
+        confirm.click.assert_not_called()
 
     def test_warning_constant_matches_case_insensitively(self):
         page, confirm = self._make_page([MESSAGE_REFUND_DEPOSITOR.upper()])

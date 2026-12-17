@@ -56,6 +56,7 @@ def create_app(config=None):
     app.config.from_file(config_file, load=load)
     app.config['TENANT_NAME'] = tenant
     app.config.update(os.environ)
+    app.config.setdefault('OM_LOG_DIR', '/app/logs')
     if isinstance(app.config.get('CACHE_MEMCACHED_SERVERS'), str):
         app.config['CACHE_MEMCACHED_SERVERS'] = app.config['CACHE_MEMCACHED_SERVERS'].split(',')
     init_logging(app)
