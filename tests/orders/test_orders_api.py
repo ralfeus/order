@@ -5,7 +5,9 @@ Tests of sale order functionality API
 from app.shipping.models.shipping import NoShipping
 from datetime import datetime, timedelta
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import requests
 from tests import BaseTestCase, db
 from app.models import Country
 from app.addresses.models import Address
@@ -931,23 +933,92 @@ class TestOrdersApi(BaseTestCase):
         res = self.client.get("/api/v1/order/product/30/status/history")
         self.assertEqual(res.status_code, 404)
 
-    def test_validate_subcustomer(self):
+    def _login_response(self, status, body):
+        response = MagicMock()
+        response.status_code = status
+        response.json.return_value = body
+        return response
+
+    @patch("common.utils.atomy_login.requests.post")
+    def test_validate_subcustomer(self, mock_post):
         setting = Setting(key="order.new.check_subcustomers", value=1, default_value=1)
         self.try_add_entities([setting])
+        # The app is shared between tests: restore its config afterwards
+        config_patch = patch.dict(self.app.config, {
+            "ATOMY_LOGIN_URL": "http://atomy-login:8000",
+            "SOCKS5_PROXY": "proxy.local:1080",
+        })
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+        mock_post.return_value = self._login_response(200, {
+            "cookieHeader": "JSESSIONID=abc",
+            "cookies": [{"name": "JSESSIONID", "value": "abc",
+                         "domain": ".atomy.com", "path": "/"}],
+            "userAgent": "Mozilla/5.0 Test",
+            "warnings": ["inactive"],
+            "reused": False,
+        })
         res = self.try_user_operation(
             lambda: self.client.post(
                 "/api/v1/order/subcustomer/validate",
-                json={"subcustomer": "test, test, test"},
+                json={"subcustomer": "23426444, Mike, atomy#01"},
             )
         )
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json["result"], "failure")
+        self.assertEqual(res.json["result"], "success")
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0],
+                         "http://atomy-login:8000/sessions")
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["username"], "23426444")
+        self.assertEqual(payload["password"], "atomy#01")
+        self.assertEqual(payload["socks5Proxy"], "socks5://proxy.local:1080")
+        self.assertTrue(payload["reuse"])
+
+        # Any non-200 response means the subcustomer isn't validated
+        for status, error in (
+            (401, "invalid_credentials"), (409, "registration_required"),
+            (422, "captcha_failed"), (422, "login_failed"),
+            (503, "browser_unavailable"), (504, "login_timeout"),
+            (500, "internal_error"), (400, "invalid_request"),
+        ):
+            with self.subTest(status=status, error=error):
+                mock_post.return_value = self._login_response(
+                    status, {"error": error, "message": f"msg {error}"})
+                res = self.client.post(
+                    "/api/v1/order/subcustomer/validate",
+                    json={"subcustomer": "23426444, Mike, wrong"},
+                )
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.json["result"], "failure")
+                self.assertIn(f"msg {error}", res.json["message"])
+
+        # The login service is unreachable
+        mock_post.side_effect = requests.ConnectionError("refused")
         res = self.client.post(
             "/api/v1/order/subcustomer/validate",
             json={"subcustomer": "23426444, Mike, atomy#01"},
         )
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json["result"], "success")
+        self.assertEqual(res.json["result"], "failure")
+        mock_post.side_effect = None
+
+        # Unparseable subcustomer: the service isn't called
+        mock_post.reset_mock()
+        res = self.client.post(
+            "/api/v1/order/subcustomer/validate",
+            json={"subcustomer": "test"},
+        )
+        self.assertEqual(res.json["result"], "failure")
+        mock_post.assert_not_called()
+
+        # The login service isn't configured
+        self.app.config["ATOMY_LOGIN_URL"] = ""
+        res = self.client.post(
+            "/api/v1/order/subcustomer/validate",
+            json={"subcustomer": "23426444, Mike, atomy#01"},
+        )
+        self.assertEqual(res.json["result"], "failure")
+        mock_post.assert_not_called()
 
         # Test subcustomer isn't to be checked
         setting.value = False
@@ -957,6 +1028,7 @@ class TestOrdersApi(BaseTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json["result"], "success")
+        mock_post.assert_not_called()
 
     def test_parse_subcustomer(self):
         from app.orders.routes.api import parse_subcustomer
@@ -1596,20 +1668,23 @@ class TestSubustomersAPI(BaseTestCase):
         )
         self.try_add_entities([self.user, self.admin, admin_role])
 
-    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_page")
-    def test_get_center_code_from_page(self, mock_get_bu_place_from_page):
-        mock_get_bu_place_from_page.return_value = "A000"
-        res = self.try_user_operation(
-            lambda: self.client.post(
-                "/api/v1/order/subcustomer/center_code", json={"subcustomer": "A000, name, pass"}
-            )
-        )
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json(), {"result": "success", "center_code": "A000"})
+    def _center_code_config(self, **values):
+        # The app is shared between tests: restore its config afterwards
+        config = {
+            "ATOMY_LOGIN_URL": "http://atomy-login:8000",
+            "SOCKS5_PROXY": "proxy.local:1080",
+            "NETWORK_MANAGER_URL": "http://network-manager:5001",
+        }
+        config.update(values)
+        config_patch = patch.dict(self.app.config, config)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
 
     @patch("app.orders.routes.subcustomer_api.get_bu_place_from_network")
-    def test_get_center_code_from_network(self, mock_get_bu_place_from_network):
-        mock_get_bu_place_from_network.return_value = "A000"
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_page")
+    def test_get_center_code_from_page(self, mock_page, mock_network):
+        self._center_code_config()
+        mock_page.return_value = "A000"
         res = self.try_user_operation(
             lambda: self.client.post(
                 "/api/v1/order/subcustomer/center_code", json={"subcustomer": "A000, name, pass"}
@@ -1617,8 +1692,45 @@ class TestSubustomersAPI(BaseTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.get_json(), {"result": "success", "center_code": "A000"})
+        mock_page.assert_called_once_with(
+            "A000", "pass", login_url="http://atomy-login:8000",
+            socks5_proxy="proxy.local:1080")
+        mock_network.assert_not_called()
 
-    def test_get_center_code_error(self):
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_network")
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_page")
+    def test_get_center_code_from_network(self, mock_page, mock_network):
+        self._center_code_config()
+        mock_page.side_effect = Exception("Cloudflare blocked the request")
+        mock_network.return_value = "A000"
+        res = self.try_user_operation(
+            lambda: self.client.post(
+                "/api/v1/order/subcustomer/center_code", json={"subcustomer": "A000, name, pass"}
+            )
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"result": "success", "center_code": "A000"})
+        mock_network.assert_called_once_with("A000", "http://network-manager:5001")
+
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_network")
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_page")
+    def test_get_center_code_without_login_service(self, mock_page, mock_network):
+        self._center_code_config(ATOMY_LOGIN_URL="")
+        mock_network.return_value = "A000"
+        res = self.try_user_operation(
+            lambda: self.client.post(
+                "/api/v1/order/subcustomer/center_code", json={"subcustomer": "A000, name, pass"}
+            )
+        )
+        self.assertEqual(res.get_json(), {"result": "success", "center_code": "A000"})
+        mock_page.assert_not_called()
+
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_network")
+    @patch("app.orders.routes.subcustomer_api.get_bu_place_from_page")
+    def test_get_center_code_error(self, mock_page, mock_network):
+        self._center_code_config()
+        mock_page.side_effect = Exception("Page failed")
+        mock_network.side_effect = Exception("No such node")
         res = self.try_user_operation(
             lambda: self.client.post(
                 "/api/v1/order/subcustomer/center_code", json={"subcustomer": "A000, name, pass"}

@@ -12,10 +12,10 @@ from typing import Any, Optional
 
 from . import invoke_curl, get_json
 from common.exceptions import AtomyLoginError, HTTPError
+from common.utils.atomy_login import AtomyLoginClient
 
 URL_BASE = 'https://kr.atomy.com'
 URL_SUFFIX = '_siteId=kr&_deviceType=pc&locale=ko-KR'
-URL_NETWORK_MANAGER = 'http://localhot:5001'
 
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
@@ -161,37 +161,52 @@ def atomy_login2(username, password, socks5_proxy="") -> str:
     jwt = re.search(r'set-cookie: (JSESSIONID=.*?);', stderr).group(1)  # type: ignore
     return jwt
 
-def get_bu_place_from_network(username) -> str:
+def get_bu_place_from_network(username: str, network_manager_url: str) -> str:
+    """Gets the center code of the user from the network manager"""
     result = get_json(
-        url=f"{URL_NETWORK_MANAGER}/api/v1/node/{username}",
+        url=f"{network_manager_url.rstrip('/')}/api/v1/node/{username}",
         get_data=lambda url, method, raw_data, headers, retries, socks5_proxy, ignore_ssl_check:
             invoke_curl(url, raw_data, headers, method, retries, socks5_proxy, ignore_ssl_check),)
     return result['center_code']
 
-def get_bu_place_from_page(username, password) -> str:
-    """Gets buPlace from the page. If not found, raises an exception.
+def get_bu_place_from_page(username: str, password: str, login_url: str,
+                           socks5_proxy: Optional[str] = None) -> str:
+    """Gets buPlace from the order sheet page. If not found, raises an exception.
+
+    Logs in via the Atomy Login service. The Cloudflare clearance cookie it
+    returns is bound to the User-Agent and the exit IP it was obtained with,
+    so the page is requested with the session's User-Agent and the same proxy.
 
     :param str username: Atomy user name
     :param str password: Atomy user password
+    :param str login_url: base URL of the Atomy Login service
+    :param str socks5_proxy: SOCKS5 proxy (`host:port` or `socks5://host:port`)
     :returns str: buPlace code
-    :raises AtomyLoginError: if login fails
+    :raises AtomyLoginError: if the credentials are rejected
+    :raises AtomyLoginServiceError: if the login service fails
     :raises Exception: if buPlace is not found in the page"""
 
     logger = logging.getLogger("get_bu_place_from_page")
-    jwt = atomy_login2(username, password)
+    session = AtomyLoginClient(login_url, logger=logger).login(
+        username, password, socks5_proxy=socks5_proxy, reuse=True)
     logger.debug("Logged in successfully as %s", username)
-    cart = get_json(
+    # curl's --socks5 takes host:port without a scheme
+    curl_proxy = (socks5_proxy or '').strip().split('://', 1)[-1]
+    cookie = {"Cookie": session.cookie_header}
+    invoke_curl(
         url=f"{URL_BASE}/cart/registCart/30",
-        headers=[
-            {"Cookie": jwt}],
+        headers=[cookie, {"Content-Type": "application/json"}],
         raw_data="[]",
+        retries=0,
+        socks5_proxy=curl_proxy,
+        user_agent=session.user_agent,
     )
     document, _ = invoke_curl(
         url=f"{URL_BASE}/order/sheet",
-        headers=[
-            {"Cookie": jwt},
-            {"referer": f"{URL_BASE}/order/sheet"}],
-        retries=0
+        headers=[cookie, {"referer": f"{URL_BASE}/order/sheet"}],
+        retries=0,
+        socks5_proxy=curl_proxy,
+        user_agent=session.user_agent,
     )
     bu_code_definition = re.search(r'buPlace.*?:.*?"(.*?)\\"', document) or \
         re.search(r'buCode.*?:.*?"(.*?)\\"', document)

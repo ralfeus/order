@@ -9,7 +9,8 @@ from flask_security import login_required, roles_required
 
 from sqlalchemy import or_
 
-from common.utils.atomy import atomy_login2, get_bu_place_from_network, get_bu_place_from_page
+from common.utils.atomy import get_bu_place_from_network, get_bu_place_from_page
+from common.utils.atomy_login import AtomyLoginClient, AtomyLoginServiceError
 from common.exceptions import AtomyLoginError, HTTPError, SubcustomerParseError
 
 from app import db
@@ -165,16 +166,29 @@ def validate_subcustomer():
     if not payload or not payload.get("subcustomer"):
         abort(Response("No subcustomer data was provided", status=400))
 
-    current_app.logger.debug(f"Validating subcustomer {payload}")
+    current_app.logger.debug("Validating a subcustomer")
     try:
         subcustomer, _is_new = parse_subcustomer(payload["subcustomer"])
-        atomy_login2(subcustomer.username, subcustomer.password)
-        return jsonify({"result": "success"})
     except SubcustomerParseError as ex:
         return jsonify({"result": "failure", "message": str(ex)})
-    except AtomyLoginError as ex:
-        current_app.logger.info("Couldn't validate subcustomer %s", payload)
-        return jsonify({"result": "failure", "message": str(ex)})
+    login_url = str(current_app.config.get("ATOMY_LOGIN_URL") or "").strip()
+    if not login_url:
+        current_app.logger.error("ATOMY_LOGIN_URL isn't set: can't validate subcustomers")
+        return jsonify({
+            "result": "failure",
+            "message": "The Atomy login service isn't configured",
+        })
+    try:
+        # A successful login (HTTP 200) means the subcustomer is valid
+        AtomyLoginClient(login_url, logger=current_app.logger).login(
+            subcustomer.username, subcustomer.password,
+            socks5_proxy=current_app.config.get("SOCKS5_PROXY"),
+            reuse=True)
+        return jsonify({"result": "success"})
+    except (AtomyLoginError, AtomyLoginServiceError) as ex:
+        current_app.logger.info(
+            "Couldn't validate subcustomer %s: %s", subcustomer.username, ex)
+        return jsonify({"result": "failure", "message": ex.message or str(ex)})
 
 
 def _invoke_node_api(path, method="get", data={}):
@@ -205,17 +219,23 @@ def get_center_code():
         if subcustomer.center_code:
             return jsonify({"result": "success", "center_code": subcustomer.center_code})
         
-        code = get_bu_place_from_page(subcustomer.username, subcustomer.password)
+        login_url = str(current_app.config.get("ATOMY_LOGIN_URL") or "").strip()
+        if not login_url:
+            raise RuntimeError("ATOMY_LOGIN_URL isn't set")
+        code = get_bu_place_from_page(
+            subcustomer.username, subcustomer.password, login_url=login_url,
+            socks5_proxy=current_app.config.get("SOCKS5_PROXY"))
         return jsonify({"result": "success", "center_code": code})
     except SubcustomerParseError as ex:
         return jsonify({"result": "error", "message": str(ex)})
     except Exception as ex:
         logger.info(
-            "Couldn't get center code for subcustomer %s from page. Trying to get from network",
-            subcustomer.username,
+            "Couldn't get center code for subcustomer %s from page (%s). "
+            "Trying to get from network", subcustomer.username, ex,
         )
         try:
-            code = get_bu_place_from_network(subcustomer.username)
+            code = get_bu_place_from_network(
+                subcustomer.username, current_app.config["NETWORK_MANAGER_URL"])
             return jsonify({"result": "success", "center_code": code})
         except Exception as e:
             logger.error(

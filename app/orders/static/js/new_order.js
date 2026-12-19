@@ -1064,20 +1064,48 @@ async function update_grand_subtotal() {
     await update_total_weight(user_products);
 }
 
+/**
+ * Cancels the running request of the given kind for the subcustomer field.
+ * Its callbacks check whether they belong to the latest request
+ * (is_latest_subcustomer_request()) so they don't act after being cancelled.
+ */
+function cancel_subcustomer_request(input, kind) {
+    const xhr = $(input).data(kind);
+    if (xhr) {
+        $(input).removeData(kind);
+        xhr.abort();
+    }
+}
+
+function is_latest_subcustomer_request(input, kind, xhr) {
+    return $(input).data(kind) === xhr;
+}
+
+/**
+ * Checks the subcustomer when the field is left with a new value:
+ * validates the credentials (if enabled) and looks up the center code.
+ * A running check of the field is cancelled.
+ */
 function validate_subcustomer(sender) {
-    return;
-    if (!parseInt($('#check_subcustomers').val())) {
+    const kind = 'validationRequest';
+    cancel_subcustomer_request(sender, kind);
+    $(sender).removeClass('is-valid').removeClass('is-invalid');
+    $(sender).next().hide();
+    getCenterCode(sender);
+    if (!sender.value.trim() || !parseInt($('#check_subcustomers').val())) {
         return;
     }
-    $(sender).removeClass('is-valid').removeClass('is-invalid');
     $(sender).next().show();
-    $.ajax({
+    const xhr = $.ajax({
         url: '/api/v1/order/subcustomer/validate',
         method: 'post',
         dataType: 'json',
         contentType: 'application/json',
         data: JSON.stringify({subcustomer: sender.value}),
         success: data => {
+            if (!is_latest_subcustomer_request(sender, kind, xhr)) {
+                return;
+            }
             if (data.result) {
                 if (data.result == 'success') {
                     $(sender).addClass('is-valid');
@@ -1092,27 +1120,40 @@ function validate_subcustomer(sender) {
                 }
             }
         },
-        complete: () => $(sender).next().hide()
+        complete: () => {
+            if (is_latest_subcustomer_request(sender, kind, xhr)) {
+                $(sender).removeData(kind);
+                $(sender).next().hide();
+            }
+        }
     });
-    /// Try to get center code for subcustomer
-    getCenterCode(sender);
+    $(sender).data(kind, xhr);
 }
 
 function getCenterCode(identity) {
+    const kind = 'centerCodeRequest';
     const centerCodeInput = $('.subcustomer-center-code', $(identity).closest('.subcustomer-card'));
+    cancel_subcustomer_request(identity, kind);
     centerCodeInput
         .val('')
         .prop('disabled', false)
         .removeClass('is-valid')
         .removeClass('is-invalid')
-        .next().show();
-    $.ajax({
+        .next().hide();
+    if (!identity.value.trim()) {
+        return;
+    }
+    centerCodeInput.next().show();
+    const xhr = $.ajax({
         url: `/api/v1/order/subcustomer/center_code`,
         method: 'post',
         dataType: 'json',
         contentType: 'application/json',
         data: JSON.stringify({subcustomer: identity.value}),
         success: data => {
+            if (!is_latest_subcustomer_request(identity, kind, xhr)) {
+                return;
+            }
             if (data && data.center_code) {
                 centerCodeInput
                     .val(data.center_code)
@@ -1122,8 +1163,17 @@ function getCenterCode(identity) {
                 centerCodeInput.addClass('is-invalid');
             }
         },
+        error: () => {
+            if (is_latest_subcustomer_request(identity, kind, xhr)) {
+                centerCodeInput.addClass('is-invalid');
+            }
+        },
         complete: () => {
-            centerCodeInput.next().hide();
+            if (is_latest_subcustomer_request(identity, kind, xhr)) {
+                $(identity).removeData(kind);
+                centerCodeInput.next().hide();
+            }
         }
     });
+    $(identity).data(kind, xhr);
 }

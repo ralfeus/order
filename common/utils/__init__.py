@@ -66,8 +66,12 @@ def get_document_from_url(url, headers=[], raw_data: str=''):
         logger.exception(url, headers, raw_data)
 
 
+DEFAULT_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'
+
+
 def invoke_curl(url: str, raw_data: str='', headers=[],
-                method='GET', retries=2, socks5_proxy:str='', ignore_ssl_check=False
+                method='GET', retries=2, socks5_proxy:str='', ignore_ssl_check=False,
+                user_agent: str=DEFAULT_USER_AGENT
                 ):
     '''Calls curl and returns its stdout and stderr'''
     _logger = logging.root.getChild('invoke_curl')
@@ -85,7 +89,7 @@ def invoke_curl(url: str, raw_data: str='', headers=[],
         '-X', method,
         # '--socks5', 'localhost:9050',
         '-v',
-        '-H', 'User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+        '-H', f'User-Agent: {user_agent}',
         ] + headers_list + raw_data_param + socks5_proxy_param + ignore_ssl_check_param
     _logger.debug(' '.join(run_params))
 
