@@ -12,6 +12,8 @@
     "EXPLAIN_TEMPLATE_LOADING": false,
 
     "DATA_PATH": "tests/data",
+    "BROWSER_URL": "ws://browser:3000/test-browser-path",
+    "ATOMY_LOGIN_URL": "http://atomy-login:8000",
     "INVOICE_TEMPLATES_PATH": "tests/invoices/tenant_templates",
     "PRODUCT_IMPORT_PERIOD": 300,
     "FREE_LOCAL_SHIPPING_AMOUNT_THRESHOLD": 30000,

@@ -1,8 +1,8 @@
 import logging
 import os
-from tempfile import TemporaryDirectory
+import tempfile
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from lxml.etree import fromstring
 from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -21,22 +21,19 @@ from app.purchase.models.vendors.atomy_quick import (
     AFFILIATED_BRANCH_PATTERN,
     AffiliatedBranchError,
     AtomyQuick,
-    MESSAGE_INACTIVE,
-    MESSAGE_REGISTRATION_NEEDED,
     MESSAGE_REFUND_DEPOSITOR,
     URL_BASE,
     close_notices,
     confirm_password_if_required,
     masked_text_pattern,
-    remove_stale_profile_singletons,
     select_address,
-    solve_turnstile,
     try_click,
     update_address,
     wait_for_address_form_closed,
 )
 from app.users.models import Role, User
 from common.exceptions import AtomyLoginError, ProductNotAvailableError, PurchaseOrderError
+from common.utils.atomy_login import AtomyLoginServiceError, AtomySession
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +100,6 @@ def _build_playwright_mock():
     browser.new_context.return_value = context
 
     ctx = MagicMock()
-    ctx.chromium.launch_persistent_context.return_value = context
     ctx.chromium.connect.return_value = browser
     ctx.chromium.connect_over_cdp.return_value = browser
 
@@ -158,7 +154,6 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         # exercise orchestration logic only; __get_product_by_id is patched
         # per-test to allow differentiated product behaviour.
         self._browser_patches = [
-            patch.object(AtomyQuick, '_AtomyQuick__login'),
             patch.object(AtomyQuick, '_AtomyQuick__init_quick_order'),
             patch.object(AtomyQuick, '_AtomyQuick__set_purchase_date'),
             patch.object(AtomyQuick, '_AtomyQuick__register_cart', return_value={}),
@@ -174,8 +169,20 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         ]
         for bp in self._browser_patches:
             bp.start()
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        pw.chromium.connect.reset_mock()
+        pw.chromium.connect_over_cdp.reset_mock()
+        self._login_client_patch = patch(
+            'app.purchase.models.vendors.atomy_quick.AtomyLoginClient')
+        self.mock_login_client_cls = self._login_client_patch.start()
+        self.mock_login_client_cls.return_value.login.return_value = \
+            AtomySession(
+                cookies=[{'name': 'JSESSIONID', 'value': 'abc',
+                          'domain': '.atomy.com', 'path': '/'}],
+                user_agent='Mozilla/5.0 Test')
 
     def tearDown(self):
+        self._login_client_patch.stop()
         for bp in self._browser_patches:
             bp.stop()
         return super().tearDown()
@@ -212,19 +219,95 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         self.assertEqual(res[0].payment_account, "456")
 
     @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id', new=_PRODUCT_OK_MOCK)
-    def test_post_purchase_order_cleans_stale_profile_singletons(self):
-        with TemporaryDirectory() as data_dir:
-            profile_dir = os.path.join(data_dir, 'browser_profiles', 's1')
-            os.makedirs(profile_dir)
-            for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
-                os.symlink('old-container-34', os.path.join(profile_dir, name))
-            po = self._make_po("000000")
-            config = dict(current_app.config)
-            config['DATA_PATH'] = data_dir
-            AtomyQuick(config=config).post_purchase_order(po)
-            for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
-                self.assertFalse(
-                    os.path.lexists(os.path.join(profile_dir, name)), name)
+    def test_post_purchase_order_logs_in_via_service(self):
+        po = self._make_po("000000")
+        AtomyQuick(config=current_app.config).post_purchase_order(po)
+        self.mock_login_client_cls.assert_called_once_with(
+            'http://atomy-login:8000', logger=ANY)
+        self.mock_login_client_cls.return_value.login.assert_called_once_with(
+            's1', 'p1', user_agent=None, socks5_proxy=None, video_name=None)
+
+    @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id', new=_PRODUCT_OK_MOCK)
+    def test_post_purchase_order_service_unavailable_is_retried(self):
+        self.mock_login_client_cls.return_value.login.side_effect = (
+            AtomyLoginServiceError(
+                'Browser is down', code='browser_unavailable', status=503,
+                retryable=True))
+        po = self._make_po("000000")
+        with self.assertRaises(PurchaseOrderError) as ctx:
+            AtomyQuick(config=current_app.config).post_purchase_order(po)
+        # 1 initial attempt + 3 retries
+        self.assertEqual(
+            self.mock_login_client_cls.return_value.login.call_count, 4)
+        self.assertTrue(ctx.exception.retry)
+
+    @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id', new=_PRODUCT_OK_MOCK)
+    def test_post_purchase_order_uses_same_proxy_for_browser_and_login(self):
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        pw.reset_mock()
+        config = dict(current_app.config)
+        config['SOCKS5_PROXY'] = 'proxy.local:1080'
+        po = self._make_po("000000")
+        AtomyQuick(config=config).post_purchase_order(po)
+
+        pw.chromium.connect.assert_called_once_with(
+            'ws://browser:3000/test-browser-path')
+        context_kwargs = pw.chromium.connect.return_value.new_context.call_args.kwargs
+        self.assertEqual(context_kwargs['proxy'],
+                         {'server': 'socks5://proxy.local:1080'})
+        self.mock_login_client_cls.return_value.login.assert_called_once_with(
+            's1', 'p1', user_agent=None,
+            socks5_proxy='socks5://proxy.local:1080', video_name=None)
+
+    @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id', new=_PRODUCT_OK_MOCK)
+    def test_post_purchase_order_does_not_proxy_a_direct_browser(self):
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        pw.reset_mock()
+        config = dict(current_app.config)
+        config.pop('SOCKS5_PROXY', None)
+        po = self._make_po("000000")
+        AtomyQuick(config=config).post_purchase_order(po)
+
+        context_kwargs = pw.chromium.connect.return_value.new_context.call_args.kwargs
+        self.assertNotIn('proxy', context_kwargs)
+        self.mock_login_client_cls.return_value.login.assert_called_once_with(
+            's1', 'p1', user_agent=None, socks5_proxy=None, video_name=None)
+
+    @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id', new=_PRODUCT_OK_MOCK)
+    def test_post_purchase_order_closes_its_context_not_shared_browser(self):
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        pw.reset_mock()
+        po = self._make_po("000000")
+        AtomyQuick(config=current_app.config).post_purchase_order(po)
+
+        browser = pw.chromium.connect.return_value
+        browser.new_context.return_value.close.assert_called_once()
+        browser.close.assert_not_called()
+
+    def test_post_purchase_order_redacts_browser_url_on_connection_error(self):
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        browser_url = 'ws://browser:3000/test-browser-path'
+        po = self._make_po("000000")
+        error = Exception(f'could not connect to {browser_url}')
+        with patch.object(pw.chromium, 'connect', side_effect=error), \
+                patch.object(pw.chromium, 'connect_over_cdp',
+                             side_effect=error), \
+                self.assertLogs(level='ERROR') as logs:
+            with self.assertRaisesRegex(RuntimeError, 'atomy-browser service'):
+                AtomyQuick(config=current_app.config).post_purchase_order(po)
+        self.assertNotIn('test-browser-path', '\n'.join(logs.output))
+
+    def test_post_purchase_order_requires_service_configuration(self):
+        pw = _PW_MOCK.return_value.__enter__.return_value
+        pw.reset_mock()
+        po = self._make_po("000000")
+        for setting in ('BROWSER_URL', 'ATOMY_LOGIN_URL'):
+            with self.subTest(setting=setting):
+                config = dict(current_app.config)
+                config[setting] = ''
+                with self.assertRaisesRegex(RuntimeError, setting):
+                    AtomyQuick(config=config).post_purchase_order(po)
+        pw.chromium.connect.assert_not_called()
 
     @patch.object(AtomyQuick, '_AtomyQuick__get_product_by_id',
                   new=MagicMock(side_effect=ProductNotAvailableError("000000", "Out of stock")))
@@ -303,153 +386,273 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
             AtomyQuick(config=current_app.config).update_purchase_order_status(po)
 
 
-# ---------------------------------------------------------------------------
-# Unit tests for __login (no real browser)
-# ---------------------------------------------------------------------------
+class _LoginServiceHelpers:
+    """Helpers for the tests of the login through the Atomy Login service."""
 
-class TestAtomyQuickLoginUnit(BaseTestCase):
-    """Unit tests for __login — no real browser required."""
+    LOGIN_URL = 'http://atomy-login:8000'
+    USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Test'
 
-    def _make_page_mock(self, has_popup: bool):
+    def _config(self, **overrides):
+        config = dict(current_app.config)
+        config['ATOMY_LOGIN_URL'] = self.LOGIN_URL
+        config.update(overrides)
+        return config
+
+    def _make_page(self, login_form_visible=False):
         page = MagicMock()
-        close_btn_locator = MagicMock()
-        close_btn_locator.count.return_value = 1 if has_popup else 0
-        form_locator = MagicMock()
+        page.evaluate.return_value = self.USER_AGENT
+        page.url = f'{URL_BASE}/main'
+        login_form = MagicMock()
+        login_form.count.return_value = 1 if login_form_visible else 0
+        login_form.first.is_visible.return_value = login_form_visible
+        page.locator.return_value = login_form
+        return page
 
-        def locator_side_effect(selector):
-            if 'close-button' in selector:
-                return close_btn_locator
-            return form_locator
+    def _make_session(self, **overrides):
+        params = dict(
+            cookies=[{'name': 'JSESSIONID', 'value': 'abc',
+                      'domain': '.atomy.com', 'path': '/'}],
+            user_agent=self.USER_AGENT,
+        )
+        params.update(overrides)
+        return AtomySession(**params)
 
-        page.locator.side_effect = locator_side_effect
-        wff_result = MagicMock()
-        wff_result.json_value.return_value = 'form_gone'
-        page.wait_for_function.return_value = wff_result
-        return page, close_btn_locator
+    def _make_po(self, username='u123', password='secret', po_id='PO-1'):
+        return SimpleNamespace(
+            id=po_id,
+            customer=SimpleNamespace(username=username, password=password))
 
-    def test_login_dismisses_popup_when_present(self):
-        """Regression: popup close-button must be clicked before the login
-        button; without this the click is intercepted and wait_for_function
-        times out."""
-        page, close_btn = self._make_page_mock(has_popup=True)
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        AtomyQuick(config=current_app.config)._AtomyQuick__login(page, po)
-        close_btn.first.click.assert_called_once()
+    def _login(self, page=None, session=None, context=None, po=None,
+               config=None, vendor=None, client_side_effect=None,
+               download_side_effect=None):
+        page = page or self._make_page()
+        context = context or MagicMock()
+        po = po or self._make_po()
+        # Pass a prebuilt vendor to configure the logging before entering
+        # assertLogs: the vendor's constructor sets the root logger level
+        vendor = vendor or AtomyQuick(config=config or self._config())
+        with patch('app.purchase.models.vendors.atomy_quick.AtomyLoginClient') \
+                as client_cls:
+            if client_side_effect is not None:
+                client_cls.return_value.login.side_effect = client_side_effect
+            else:
+                client_cls.return_value.login.return_value = \
+                    session or self._make_session()
+            if download_side_effect is not None:
+                client_cls.return_value.download_video.side_effect = \
+                    download_side_effect
+            vendor._AtomyQuick__login_via_service(context, page, po)
+            return client_cls, context, page, vendor
 
-    def test_login_no_popup(self):
-        """Login must succeed without error when no popup is present."""
-        page, close_btn = self._make_page_mock(has_popup=False)
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        AtomyQuick(config=current_app.config)._AtomyQuick__login(page, po)
-        close_btn.first.click.assert_not_called()
 
-    def test_login_fails_when_turnstile_not_solved(self):
-        """Turnstile must be solved before the login button is clicked."""
-        page, _ = self._make_page_mock(has_popup=False)
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        with patch("app.purchase.models.vendors.atomy_quick.solve_turnstile",
-                   return_value=False):
-            with self.assertRaises(AtomyLoginError):
-                AtomyQuick(config=current_app.config)._AtomyQuick__login(page, po)
-        page.click.assert_not_called()
+
+class TestAtomyQuickLoginServiceUnit(_LoginServiceHelpers, BaseTestCase):
+    """Unit tests for the login through the Atomy Login service (no browser)."""
+
+    def test_cookies_are_injected_and_main_page_opened(self):
+        session = self._make_session()
+        client_cls, context, page, vendor = self._login(session=session)
+        client_cls.assert_called_once_with(self.LOGIN_URL, logger=ANY)
+        client_cls.return_value.login.assert_called_once_with(
+            'u123', 'secret', user_agent=self.USER_AGENT, socks5_proxy=None,
+            video_name=None)
+        context.add_cookies.assert_called_once_with(session.cookies)
+        page.goto.assert_called_once_with(f'{URL_BASE}/main')
+
+    def test_socks5_proxy_is_passed_to_the_service(self):
+        client_cls, _, _, _ = self._login(
+            config=self._config(SOCKS5_PROXY='proxy.local:1080'))
+        client_cls.return_value.login.assert_called_once_with(
+            'u123', 'secret', user_agent=self.USER_AGENT,
+            socks5_proxy='socks5://proxy.local:1080', video_name=None)
+
+    def test_non_string_user_agent_is_not_sent(self):
+        page = self._make_page()
+        page.evaluate.return_value = True
+        client_cls, _, _, _ = self._login(page=page)
+        client_cls.return_value.login.assert_called_once_with(
+            'u123', 'secret', user_agent=None, socks5_proxy=None,
+            video_name=None)
+
+    def test_inactive_warning_is_logged(self):
+        session = self._make_session(warnings=['inactive'])
+        vendor = AtomyQuick(config=self._config())
+        with self.assertLogs(level='WARNING') as logs:
+            self._login(session=session, vendor=vendor)
+        self.assertIn("The account is inactive. Can proceed",
+                      '\n'.join(logs.output))
+
+    def test_visa_expired_warning_is_logged(self):
+        session = self._make_session(warnings=['visa_expired'])
+        vendor = AtomyQuick(config=self._config())
+        with self.assertLogs(level='WARNING') as logs:
+            self._login(session=session, vendor=vendor)
+        self.assertIn("Visa of u123 has expired", '\n'.join(logs.output))
+
+    def test_unknown_warning_is_logged(self):
+        session = self._make_session(warnings=['something_new'])
+        vendor = AtomyQuick(config=self._config())
+        with self.assertLogs(level='WARNING') as logs:
+            self._login(session=session, vendor=vendor)
+        self.assertIn("reported a warning for u123: something_new",
+                      '\n'.join(logs.output))
+
+    def test_user_agent_mismatch_is_warned(self):
+        session = self._make_session(user_agent='Mozilla/5.0 Other')
+        vendor = AtomyQuick(config=self._config())
+        with self.assertLogs(level='WARNING') as logs:
+            self._login(session=session, vendor=vendor)
+        self.assertIn("Cloudflare may reject the session",
+                      '\n'.join(logs.output))
+
+    def test_retryable_service_error_raises_retryable_po_error(self):
+        error = AtomyLoginServiceError(
+            'Browser is down', code='browser_unavailable', status=503,
+            retryable=True)
+        with self.assertRaises(PurchaseOrderError) as ctx:
+            self._login(client_side_effect=error)
+        self.assertTrue(ctx.exception.retry)
+        self.assertIn('browser_unavailable', ctx.exception.message)
+        self.assertIs(ctx.exception.__cause__, error)
+
+    def test_non_retryable_service_error_raises_non_retryable_po_error(self):
+        error = AtomyLoginServiceError(
+            'Cloudflare Turnstile challenge is not solved',
+            code='captcha_failed', status=422, retryable=False)
+        with self.assertRaises(PurchaseOrderError) as ctx:
+            self._login(client_side_effect=error)
+        self.assertFalse(ctx.exception.retry)
+
+    def test_credentials_error_is_propagated(self):
+        error = AtomyLoginError(username='u123', message='Wrong password')
+        with self.assertRaises(AtomyLoginError) as ctx:
+            self._login(client_side_effect=error)
+        self.assertIs(ctx.exception, error)
+
+    def test_cookies_are_not_injected_on_service_error(self):
+        context = MagicMock()
+        with self.assertRaises(PurchaseOrderError):
+            self._login(context=context,
+                        client_side_effect=AtomyLoginServiceError('down'))
+        context.add_cookies.assert_not_called()
+
+    def test_not_accepted_session_raises_login_error(self):
+        page = self._make_page(login_form_visible=True)
+        context = MagicMock()
+        with self.assertRaises(AtomyLoginError) as ctx:
+            self._login(page=page, context=context)
+        self.assertEqual(
+            ctx.exception.message,
+            'The session returned by the login service was not accepted')
+        context.add_cookies.assert_called_once()
+
+    def test_password_is_not_logged(self):
+        vendor = AtomyQuick(config=self._config())
+        with self.assertLogs(level='DEBUG') as logs:
+            self._login(vendor=vendor)
+        self.assertNotIn('secret', '\n'.join(logs.output))
+
+
+class TestAtomyQuickLoginVideo(_LoginServiceHelpers, BaseTestCase):
+    """The login service records the login when PO_RECORD_VIDEO is on and the
+    video is saved next to the purchase order's own video."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.target = os.path.join(
+            self.tmp.name, 'po', 'video', 'PO-1-login.webm')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def _video_config(self, **overrides):
+        params = dict(PO_RECORD_VIDEO=True, TENANT_NAME='kon',
+                      DATA_PATH=self.tmp.name)
+        params.update(overrides)
+        return self._config(**params)
+
+    def test_no_video_is_requested_when_recording_is_off(self):
+        client_cls, _, _, _ = self._login(
+            config=self._video_config(PO_RECORD_VIDEO=False))
+        self.assertIsNone(
+            client_cls.return_value.login.call_args.kwargs['video_name'])
+        client_cls.return_value.download_video.assert_not_called()
+
+    def test_video_is_requested_under_the_tenant_and_po_id(self):
+        client_cls, _, _, _ = self._login(config=self._video_config())
+        self.assertEqual(
+            client_cls.return_value.login.call_args.kwargs['video_name'],
+            'kon.PO-1')
+
+    def test_video_name_is_cleaned(self):
+        client_cls, _, _, _ = self._login(
+            config=self._video_config(TENANT_NAME='.my tenant/x'))
+        self.assertEqual(
+            client_cls.return_value.login.call_args.kwargs['video_name'],
+            'my_tenant_x.PO-1')
+
+    def test_reported_video_is_downloaded_next_to_the_po_video(self):
+        client_cls, _, _, _ = self._login(
+            config=self._video_config(),
+            session=self._make_session(video='kon.PO-1'))
+        client_cls.return_value.download_video.assert_called_once_with(
+            'kon.PO-1', self.target)
+
+    def test_nothing_is_downloaded_when_no_video_is_reported(self):
+        """E.g. a reused session: the service ran no browser."""
+        client_cls, _, _, _ = self._login(
+            config=self._video_config(), session=self._make_session())
+        client_cls.return_value.download_video.assert_not_called()
+
+    def test_video_of_a_failed_login_is_downloaded(self):
+        error = AtomyLoginServiceError(
+            'Turnstile not solved', code='captcha_failed', status=422)
+        with patch('app.purchase.models.vendors.atomy_quick.AtomyLoginClient') \
+                as client_cls:
+            client_cls.return_value.login.side_effect = error
+            vendor = AtomyQuick(config=self._video_config())
+            with self.assertRaises(PurchaseOrderError) as ctx:
+                vendor._AtomyQuick__login_via_service(
+                    MagicMock(), self._make_page(), self._make_po())
+        self.assertIs(ctx.exception.__cause__, error)
+        client_cls.return_value.download_video.assert_called_once_with(
+            'kon.PO-1', self.target)
+
+    def test_video_of_rejected_credentials_is_downloaded(self):
+        error = AtomyLoginError(username='u123', message='Wrong password')
+        with patch('app.purchase.models.vendors.atomy_quick.AtomyLoginClient') \
+                as client_cls:
+            client_cls.return_value.login.side_effect = error
+            vendor = AtomyQuick(config=self._video_config())
+            with self.assertRaises(AtomyLoginError) as ctx:
+                vendor._AtomyQuick__login_via_service(
+                    MagicMock(), self._make_page(), self._make_po())
+        self.assertIs(ctx.exception, error)
+        client_cls.return_value.download_video.assert_called_once()
+
+    def test_download_failure_does_not_fail_the_login(self):
+        vendor = AtomyQuick(config=self._video_config())
+        with self.assertLogs(level='WARNING') as logs:
+            _, context, _, _ = self._login(
+                vendor=vendor, session=self._make_session(video='kon.PO-1'),
+                download_side_effect=AtomyLoginServiceError('gone'))
+        context.add_cookies.assert_called_once()
+        self.assertIn("Failed to save the login video", '\n'.join(logs.output))
+
+    def test_download_failure_keeps_the_login_error(self):
+        error = AtomyLoginServiceError('down', code='browser_unavailable',
+                                       status=503, retryable=True)
+        with self.assertRaises(PurchaseOrderError) as ctx:
+            self._login(config=self._video_config(), client_side_effect=error,
+                        download_side_effect=AtomyLoginServiceError('gone'))
+        self.assertIs(ctx.exception.__cause__, error)
+
 
 
 class TestAtomyQuickHelpersUnit(BaseTestCase):
-    """Unit tests for Turnstile solving and notice closing helpers."""
-
-    @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-    def test_turnstile_skipped_when_login_is_enabled(self):
-        page = MagicMock()
-        page.evaluate.return_value = True
-        self.assertTrue(solve_turnstile(page))
-        page.evaluate.assert_called_once()
-
-    @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-    def test_turnstile_clicks_checkbox_in_challenge_frame(self):
-        """The checkbox lives in a cross-origin frame, so it must be clicked
-        through that frame. Layouts without a frame checkbox are covered by
-        the widget coordinates fallback."""
-        page = MagicMock()
-        state = {'clicks': 0, 'evaluates': 0}
-
-        def evaluate(script):
-            state['evaluates'] += 1
-            if state['evaluates'] <= 15:
-                return False
-            return state['clicks'] > 0
-
-        page.evaluate.side_effect = evaluate
-        frame = MagicMock()
-        frame.url = ('https://challenges.cloudflare.com/cdn-cgi/challenge-platform'
-                     '/h/g/turnstile/f/av0')
-        frame.locator.return_value.first.click.side_effect = (
-            lambda **kwargs: state.__setitem__('clicks', state['clicks'] + 1))
-        page.frames = [frame]
-
-        self.assertTrue(solve_turnstile(page))
-        frame.locator.assert_called_once_with(
-            'input[type="checkbox"], label, #challenge-stage')
-        frame.locator.return_value.first.click.assert_called_once_with(timeout=5000)
-
-    @patch("app.purchase.models.vendors.atomy_quick.uniform", return_value=3.25)
-    @patch("app.purchase.models.vendors.atomy_quick.sleep")
-    def test_turnstile_waits_random_delay_before_click(
-            self, mock_sleep, mock_uniform):
-        page = MagicMock()
-        events = []
-        state = {'clicks': 0, 'evaluates': 0}
-
-        def evaluate(script):
-            state['evaluates'] += 1
-            if state['evaluates'] <= 15:
-                return False
-            return state['clicks'] > 0
-
-        def click(**kwargs):
-            events.append(('click', kwargs))
-            state['clicks'] += 1
-
-        mock_sleep.side_effect = lambda seconds: events.append(('sleep', seconds))
-        page.evaluate.side_effect = evaluate
-        frame = MagicMock()
-        frame.url = ('https://challenges.cloudflare.com/cdn-cgi/challenge-platform'
-                     '/h/g/turnstile/f/av0')
-        frame.locator.return_value.first.click.side_effect = click
-        page.frames = [frame]
-
-        self.assertTrue(solve_turnstile(page))
-        mock_uniform.assert_called_once_with(0, 5)
-        self.assertLess(
-            events.index(('sleep', 3.25)),
-            events.index(('click', {'timeout': 5000})))
-
-    @patch("app.purchase.models.vendors.atomy_quick.uniform", return_value=2.5)
-    @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-    def test_turnstile_skips_click_when_solved_during_delay(self, mock_uniform):
-        page = MagicMock()
-        state = {'evaluates': 0}
-
-        def evaluate(script):
-            state['evaluates'] += 1
-            return state['evaluates'] > 15
-
-        page.evaluate.side_effect = evaluate
-        frame = MagicMock()
-        frame.url = ('https://challenges.cloudflare.com/cdn-cgi/challenge-platform'
-                     '/h/g/turnstile/f/av0')
-        page.frames = [frame]
-
-        self.assertTrue(solve_turnstile(page))
-        mock_uniform.assert_called_once_with(0, 5)
-        frame.locator.assert_not_called()
-
-    @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-    def test_turnstile_returns_false_when_challenge_is_not_solved(self):
-        page = MagicMock()
-        page.evaluate.return_value = False
-        page.frames = []
-        page.locator.return_value.first.bounding_box.return_value = None
-        self.assertFalse(solve_turnstile(page))
+    """Unit tests for browser helpers."""
 
     @patch("app.purchase.models.vendors.atomy_quick.try_click")
     def test_select_address_wait_for_function_signature(self, mock_try_click):
@@ -582,25 +785,6 @@ class TestAtomyQuickHelpersUnit(BaseTestCase):
         self.assertEqual(
             mock_update.call_args.kwargs['password'], 'secret')
 
-    def test_remove_stale_profile_singletons(self):
-        with TemporaryDirectory() as profile_dir:
-            for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
-                os.symlink('old-container-34', os.path.join(profile_dir, name))
-            kept_file = os.path.join(profile_dir, 'Preferences')
-            with open(kept_file, 'w') as file:
-                file.write('{}')
-
-            removed = remove_stale_profile_singletons(profile_dir)
-
-            self.assertEqual(
-                set(removed),
-                {'SingletonLock', 'SingletonCookie', 'SingletonSocket'})
-            for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
-                self.assertFalse(
-                    os.path.lexists(os.path.join(profile_dir, name)), name)
-            self.assertTrue(os.path.exists(kept_file))
-            self.assertEqual(remove_stale_profile_singletons(profile_dir), [])
-
     @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
     def test_close_notices_falls_back_to_js_click(self):
         """Carousel notice close buttons never become stable, so a failed
@@ -660,211 +844,6 @@ class TestAtomyQuickInitQuickOrder(BaseTestCase):
         with patch("app.purchase.models.vendors.atomy_quick.close_notices"):
             vendor._AtomyQuick__init_quick_order(page)
         page.wait_for_url.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# Integration-style login scenarios — fully mocked (no real browser/network)
-# ---------------------------------------------------------------------------
-
-@patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-class TestAtomyQuickLogin(BaseTestCase):
-    """Tests for the __login flow covering success and the two alert variants.
-    Uses mock Playwright pages so no real browser or credentials are needed."""
-
-    # (outcome, alert_message, username, password, expect_success, label)
-    SCENARIOS = [
-        ('success', '',                         'any_user', 'pass', True,  'clean login'),
-        ('alert',   MESSAGE_REGISTRATION_NEEDED,'reg_user', 'pass', False, 'registration-required alert'),
-        ('alert',   'Invalid credentials',      'baduser',  'bad',  False, 'wrong credentials'),
-    ]
-
-    def _make_login_page(self, outcome: str, alert_message: str):
-        """Return a page mock whose wait_for_function simulates the given outcome.
-
-        outcome='success' → triggered == 'form_gone' (login OK)
-        outcome='alert'   → triggered == 'alert', alert locator returns alert_message
-        """
-        page = MagicMock()
-
-        # Generic locator: count=0 (no blocking popups), page back-ref fixed
-        locator = MagicMock()
-        locator.count.return_value = 0
-        locator.page = page
-        if outcome == 'alert':
-            locator.first.text_content.return_value = alert_message
-        page.locator.return_value = locator
-
-        wff_result = MagicMock()
-        wff_result.json_value.return_value = 'form_gone' if outcome == 'success' else 'alert'
-        page.wait_for_function.return_value = wff_result
-        return page
-
-    def test_login(self):
-        for outcome, alert_msg, username, password, expect_success, label in self.SCENARIOS:
-            with self.subTest(label=label):
-                page = self._make_login_page(outcome, alert_msg)
-                vendor = AtomyQuick(logger=logging.getLogger(self.__class__.__name__))
-                po = SimpleNamespace(
-                    customer=SimpleNamespace(username=username, password=password)
-                )
-                try:
-                    vendor._AtomyQuick__login(page, po)
-                    self.assertTrue(
-                        expect_success,
-                        f"[{label}] expected AtomyLoginError but login succeeded",
-                    )
-                except AtomyLoginError:
-                    self.assertFalse(
-                        expect_success,
-                        f"[{label}] expected login to succeed but got AtomyLoginError",
-                    )
-
-    def test_login_redirects_from_post_login_page_to_main(self):
-        """After login Atomy lands on /aq/open, so the main page must be
-        opened explicitly before looking for the Quick Order link."""
-        page = self._make_login_page('success', '')
-        page.url = f'{URL_BASE}/aq/open'
-        vendor = AtomyQuick(logger=logging.getLogger(self.__class__.__name__))
-        po = SimpleNamespace(
-            customer=SimpleNamespace(username='u', password='p'))
-        vendor._AtomyQuick__login(page, po)
-        self.assertEqual(page.goto.call_args, call(f'{URL_BASE}/main'))
-
-
-# ---------------------------------------------------------------------------
-# Visa renewal popup during login
-# ---------------------------------------------------------------------------
-
-@patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())
-class TestAtomyQuickLoginVisaPopup(BaseTestCase):
-    """Accounts with expired visa get a "비자갱신 안내" layer-box (no id) right
-    after login. It must be closed and the login must proceed."""
-
-    def _make_page_mock(self, race_results: list[str], alert_message: str = ''):
-        page = MagicMock()
-        visa_box = MagicMock()
-        other_locator = MagicMock()
-        other_locator.count.return_value = 0
-        other_locator.first.text_content.return_value = alert_message
-
-        def locator_side_effect(selector, *args, **kwargs):
-            if 'layer-box' in selector:
-                return visa_box
-            return other_locator
-
-        page.locator.side_effect = locator_side_effect
-        wff_results = []
-        for value in race_results:
-            wff = MagicMock()
-            wff.json_value.return_value = value
-            wff_results.append(wff)
-        page.wait_for_function.side_effect = wff_results
-        return page, visa_box
-
-    def test_login_closes_visa_popup_and_proceeds(self):
-        page, visa_box = self._make_page_mock(['visa', 'form_gone'])
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        vendor = AtomyQuick(logger=logging.getLogger(self.__class__.__name__))
-        with self.assertLogs(level='WARNING') as logs:
-            vendor._AtomyQuick__login(page, po)
-        visa_box.locator.assert_called_with('[layer-role="close-button"]')
-        visa_box.locator.return_value.click.assert_called_once()
-        self.assertTrue(any('visa' in line.lower() for line in logs.output))
-        self.assertEqual(page.wait_for_function.call_count, 2)
-
-    def test_login_fails_when_visa_popup_keeps_appearing(self):
-        page, visa_box = self._make_page_mock(['visa'] * 10)
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        vendor = AtomyQuick(logger=logging.getLogger(self.__class__.__name__))
-        with self.assertRaises(AtomyLoginError):
-            vendor._AtomyQuick__login(page, po)
-        self.assertLessEqual(page.wait_for_function.call_count, 3)
-
-    def _login(self, page):
-        po = SimpleNamespace(customer=SimpleNamespace(username='u', password='p'))
-        vendor = AtomyQuick(logger=logging.getLogger(self.__class__.__name__))
-        vendor._AtomyQuick__login(page, po)
-
-    def test_alert_takes_precedence_over_visa_popup(self):
-        """Wrong credentials alert must still fail login even if the visa
-        popup is present: the race reports 'alert' first."""
-        page, visa_box = self._make_page_mock(['alert'], 'Invalid credentials')
-        with self.assertRaises(AtomyLoginError):
-            self._login(page)
-        visa_box.locator.return_value.click.assert_not_called()
-
-    def test_visa_popup_followed_by_inactive_alert(self):
-        """After closing the visa popup the inactive-account alert is handled
-        as before and login proceeds."""
-        page, visa_box = self._make_page_mock(['visa', 'alert'], MESSAGE_INACTIVE)
-        self._login(page)
-        visa_box.locator.return_value.click.assert_called_once()
-        page.goto.assert_called_with(f'{URL_BASE}/main')
-
-    def test_visa_popup_followed_by_registration_alert(self):
-        page, _ = self._make_page_mock(['visa', 'alert'], MESSAGE_REGISTRATION_NEEDED)
-        with self.assertRaises(AtomyLoginError):
-            self._login(page)
-
-    def test_visa_popup_not_closing_propagates_error(self):
-        """If the popup stays visible after clicking close, the wait error must
-        propagate instead of the login silently continuing."""
-        page, visa_box = self._make_page_mock(['visa', 'form_gone'])
-        visa_box.wait_for.side_effect = TimeoutError('popup still visible')
-        with self.assertRaises(TimeoutError):
-            self._login(page)
-        self.assertEqual(page.wait_for_function.call_count, 1)
-
-    def test_visa_popup_renew_button_not_clicked(self):
-        """Only the close button may be clicked, never "바로 갱신하기"."""
-        page, visa_box = self._make_page_mock(['visa', 'form_gone'])
-        self._login(page)
-        selectors = [c.args[0] for c in visa_box.locator.call_args_list]
-        self.assertEqual(selectors, ['[layer-role="close-button"]'])
-
-    def test_visa_popup_closed_but_login_stalls_goes_to_main(self):
-        """Closing the popup too early leaves the login form in place without
-        redirect. Login must recover by opening the main page."""
-        page, _ = self._make_page_mock(['visa', 'form_gone'])
-        def form_wait_for(state, **kwargs):
-            if state == 'hidden':
-                raise PlaywrightTimeoutError('login form still visible')
-        page.locator('div.login_form').wait_for.side_effect = form_wait_for
-        self._login(page)
-        page.goto.assert_called_with(f'{URL_BASE}/main')
-
-    VISA_MESSAGE_EN = (
-        "Your stay visa and period have expired, so your status has been "
-        "converted to consumer.")
-
-    def test_visa_popup_is_detected_by_both_messages(self):
-        """The popup is shown either in Korean or in English. Both texts must
-        be looked for by the login race and by the popup locator."""
-        page, _ = self._make_page_mock(['visa', 'form_gone'])
-        self._login(page)
-        raced = page.wait_for_function.call_args_list[0].kwargs['arg']
-        selector = next(c.args[0] for c in page.locator.call_args_list
-                        if 'layer-box' in c.args[0])
-        for shown in ("비자갱신 안내", self.VISA_MESSAGE_EN):
-            with self.subTest(shown=shown):
-                matching = [m for m in raced if m in shown]
-                self.assertEqual(len(matching), 1)
-                self.assertIn(matching[0], selector)
-
-    def test_visa_message_in_generic_alert_proceeds(self):
-        for shown in ("비자갱신 안내", self.VISA_MESSAGE_EN,
-                      "\n Your stay visa  and\n period have expired, so ..."):
-            with self.subTest(shown=shown):
-                page, _ = self._make_page_mock(['alert'], shown)
-                with self.assertLogs(level='WARNING') as logs:
-                    self._login(page)
-                self.assertTrue(any('visa' in l.lower() for l in logs.output))
-                page.goto.assert_called_with(f'{URL_BASE}/main')
-
-    def test_visa_popup_closed_and_login_progresses_no_navigation(self):
-        page, _ = self._make_page_mock(['visa', 'form_gone'])
-        self._login(page)
-        self.assertNotIn(call(f'{URL_BASE}/main'), page.goto.call_args_list)
 
 
 @patch("app.purchase.models.vendors.atomy_quick.sleep", MagicMock())

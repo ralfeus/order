@@ -1,6 +1,8 @@
 networks:
   order:
     name: order
+  atomy:
+    external: true
 
 volumes:
   builder-output:
@@ -8,8 +10,12 @@ volumes:
   # web and celery containers
   order-logs:
   om-2-logs:
-  # Per-customer persistent Patchright browser profiles, shared by celery workers
-  order-browser-profiles:
+
+# AtomyQuick connects to the shared browser service and asks the login service
+# for the authenticated session. Both services are on the external atomy network.
+x-atomy-service-environment: &atomy-service-environment
+  BROWSER_URL: ${BROWSER_URL:?BROWSER_URL must be set, e.g. in .env}
+  ATOMY_LOGIN_URL: ${ATOMY_LOGIN_URL:-http://atomy-login:8000}
 
 services:
   # neo4j:
@@ -128,11 +134,13 @@ services:
       - order-logs:/app/logs
     networks:
       - order
+      - atomy
     environment:
-      - OM_QUEUE_SERVER=rabbitmq
-      - CELERY_QUEUE=order
-      - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
-      - OM_LOG_DIR=/app/logs
+      <<: *atomy-service-environment
+      OM_QUEUE_SERVER: rabbitmq
+      CELERY_QUEUE: order
+      SQLALCHEMY_DATABASE_URI: mysql+mysqldb://root@host.docker.internal/talya
+      OM_LOG_DIR: /app/logs
 
   order-master-celery:
     build:
@@ -146,19 +154,20 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
-      - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config.json
-      - /Users/ralfeus/Projects/order/upload:/app/upload
+      - ./app/config-default.json:/app/app/config.json
+      - ./data:/app/data
       - order-logs:/app/logs
-      - order-browser-profiles:/app/data/browser_profiles
     environment:
-      - CELERY=1
-      - OM_QUEUE_SERVER=rabbitmq
-      - CELERY_QUEUE=order
-      - SQLALCHEMY_DATABASE_URI=mysql+mysqldb://root@host.docker.internal/talya
-      - OM_LOG_DIR=/app/logs
-      - LOG_RETENTION_DAYS=365
+      <<: *atomy-service-environment
+      CELERY: 1
+      OM_QUEUE_SERVER: rabbitmq
+      CELERY_QUEUE: order
+      SQLALCHEMY_DATABASE_URI: mysql+mysqldb://root@host.docker.internal/talya
+      OM_LOG_DIR: /app/logs
+      LOG_RETENTION_DAYS: 365
     networks:
       - order
+      - atomy
 
   om-2:
     build:
@@ -176,10 +185,12 @@ services:
       - om-2-logs:/app/logs
     networks:
       - order
+      - atomy
     environment:
-      - OM_QUEUE_SERVER=rabbitmq
-      - CELERY_QUEUE=om-2
-      - OM_LOG_DIR=/app/logs
+      <<: *atomy-service-environment
+      OM_QUEUE_SERVER: rabbitmq
+      CELERY_QUEUE: om-2
+      OM_LOG_DIR: /app/logs
   om-celery-2:
     build:
       context: .
@@ -193,12 +204,13 @@ services:
     volumes:
       - /Users/ralfeus/Projects/order/app/config-default.json:/app/app/config-default.json
       - om-2-logs:/app/logs
-      - order-browser-profiles:/app/data/browser_profiles
     environment:
-      - CELERY=1
-      - OM_QUEUE_SERVER=rabbitmq
-      - CELERY_QUEUE=om-2
-      - OM_LOG_DIR=/app/logs
-      - LOG_RETENTION_DAYS=365
+      <<: *atomy-service-environment
+      CELERY: 1
+      OM_QUEUE_SERVER: rabbitmq
+      CELERY_QUEUE: om-2
+      OM_LOG_DIR: /app/logs
+      LOG_RETENTION_DAYS: 365
     networks:
       - order
+      - atomy

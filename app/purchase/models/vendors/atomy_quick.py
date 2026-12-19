@@ -3,9 +3,7 @@ using quick order"""
 from __future__ import annotations
 
 from functools import reduce
-import fcntl
 import os
-from random import uniform
 import shutil
 from time import sleep
 from typing import Any, Optional
@@ -16,6 +14,7 @@ from app.purchase.models.purchase_order import PurchaseOrder
 # from app.orders.models.subcustomer import Subcustomer
 from app.tools import get_html, try_perform
 from common.utils.atomy import atomy_login2
+from common.utils.atomy_login import AtomyLoginClient, AtomyLoginServiceError
 from datetime import date, datetime, timedelta
 import json
 import logging
@@ -47,18 +46,8 @@ PRODUCTS_ADDED_TO_CART = 'The product has been added.'
 # Atomy has spelled it both "puchase ... at you" and "purchase ... at your"
 AFFILIATED_BRANCH_PATTERN = re.compile(
     r"Please pu?r?chase (.+?) at your? affiliated branch")
-MESSAGE_INACTIVE = "12개월 무실적 회원으로 일괄정리 대상자입니다. 상품 구매시 대상자에서 제외 됩니다."
-MESSAGE_REGISTRATION_NEEDED = "수당발생 안내"
-# The visa expiration notice, shown either in Korean (title) or in English (body)
-MESSAGES_VISA_EXPIRED = (
-    "비자갱신 안내",
-    "Your stay visa and period have expired",
-)
 # Non-blocking warning shown on submitting an order paid via virtual account
 MESSAGE_REFUND_DEPOSITOR = "payments made via virtual account must be in the name of"
-LOGIN_ATTEMPTS = 3
-TURNSTILE_CLICK_MAX_DELAY = 5.0
-CHROMIUM_SINGLETON_FILES = ('SingletonLock', 'SingletonCookie', 'SingletonSocket')
 
 ORDER_STATUSES = {
     "Order Placed": PurchaseOrderStatus.posted,
@@ -70,30 +59,16 @@ ORDER_STATUSES = {
     "Cancel Order": PurchaseOrderStatus.cancelled,
 }
 
+def _redact_browser_url(text: str, browser_url: str) -> str:
+    """Removes the shared websocket endpoint from a browser error message."""
+    return text.replace(browser_url, 'ws://<atomy-browser>')
+
 class AffiliatedBranchError(PurchaseOrderError):
     """The order form refused a product that may be purchased only at the
     customer's affiliated branch. The PO is to be retried without it."""
     def __init__(self, po, vendor, product_name: str, message: str):
         super().__init__(po, vendor, message, retry=True, screenshot=True)
         self.product_name = product_name
-
-def remove_stale_profile_singletons(profile_dir: str) -> list[str]:
-    """Remove Chromium's profile lock files left by an unclean browser exit.
-
-    The caller must hold the per-profile app lock. Profiles live on a
-    persistent volume, while Chromium stores the container hostname and PID in
-    SingletonLock. After the container is recreated those are stale and
-    Chromium refuses to launch until the files are removed.
-    """
-    removed = []
-    for filename in CHROMIUM_SINGLETON_FILES:
-        path = os.path.join(profile_dir, filename)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            continue
-        removed.append(filename)
-    return removed
 
 def remove_popup(object: Locator, logger: logging.Logger=logging.root):
         popup = object.page.locator('[layer-role="close-button"]')
@@ -248,64 +223,6 @@ def ensure_address_set(page, address_element, address, logger):
         select_address(page, address_element, logger)
         sleep(2)
 
-def is_login_enabled(page: Page) -> bool:
-    """Returns whether the login submit button is enabled."""
-    try:
-        return bool(page.evaluate(
-            "() => !document.querySelector('.login_btn button')?.disabled"))
-    except Exception:
-        return False
-
-def solve_turnstile(page: Page, logger: logging.Logger=logging.root) -> bool:
-    """Waits for the Cloudflare Turnstile challenge of the login form to be
-    solved. The challenge is rendered in a cross-origin iframe, so its
-    checkbox is clicked through that frame. Returns whether the login button
-    became enabled."""
-    for _ in range(15):
-        if is_login_enabled(page):
-            return True
-        sleep(.2)
-    logger.info("Cloudflare Turnstile challenge is shown, solving it")
-    for attempt in range(3):
-        delay = uniform(0, TURNSTILE_CLICK_MAX_DELAY)
-        logger.debug("Waiting %.1fs before clicking Turnstile checkbox", delay)
-        sleep(delay)
-        if is_login_enabled(page):
-            logger.info("Cloudflare Turnstile challenge solved")
-            return True
-        clicked = False
-        for frame in page.frames:
-            if 'challenges.cloudflare.com' not in frame.url:
-                continue
-            try:
-                # The checkbox may appear in the frame a bit after the frame
-                # itself, so let the click wait for it.
-                frame.locator(
-                    'input[type="checkbox"], label, #challenge-stage'
-                ).first.click(timeout=5000)
-                clicked = True
-                logger.debug("Clicked Turnstile checkbox (attempt %s)", attempt + 1)
-                break
-            except Exception as ex:
-                logger.debug("Couldn't click Turnstile checkbox: %s", ex)
-        if not clicked:
-            try:
-                widget = page.locator(
-                    'iframe[src*="challenges.cloudflare.com"]').first
-                box = widget.bounding_box()
-                if box:
-                    page.mouse.click(box['x'] + 30, box['y'] + box['height'] / 2)
-                    clicked = True
-                    logger.debug("Clicked Turnstile widget by coordinates")
-            except Exception as ex:
-                logger.debug("Couldn't click Turnstile widget: %s", ex)
-        for _ in range(30):
-            if is_login_enabled(page):
-                logger.info("Cloudflare Turnstile challenge solved")
-                return True
-            sleep(.5)
-    return False
-
 def close_notices(page: Page, logger: logging.Logger=logging.root):
     """Closes notice layers (PV status, promotions) blocking the page."""
     selectors = (
@@ -339,29 +256,6 @@ def contains_message(text: str, message: str) -> bool:
     """Returns whether the text contains the message, ignoring the case and
     whitespace differences (line breaks, non-breaking spaces etc.)"""
     return ' '.join(message.split()).lower() in ' '.join(text.split()).lower()
-
-def is_visa_message(text: str) -> bool:
-    """Returns whether the text is the visa expiration notice."""
-    return any(contains_message(text, message) for message in MESSAGES_VISA_EXPIRED)
-
-def handle_login_alert(user, page: Page, logger: logging.Logger=logging.root):
-    sleep(1)
-    message = page.locator('div#layer_alert, div#lyr_login_allowance').first.text_content() or ''
-    if MESSAGE_INACTIVE in message:
-        logger.warning("The account is inactive. Can proceed")
-        # try_click(
-        #     page.locator('button[layer-role="confirm-button"]'),
-        #     lambda: page.wait_for_selector('div#layer_alert', state='detached'))
-    elif is_visa_message(message):
-        logger.warning(
-            "Visa of %s has expired, the account is converted to consumer. "
-            "Can proceed", user.username)
-    elif MESSAGE_REGISTRATION_NEEDED in message:
-        logger.warning("The account needs additional registration. Can proceed")
-        raise AtomyLoginError(username=user.username, message=message)
-    else:
-        raise AtomyLoginError(username=user.username, password=user.password, message=message)
-    page.goto(f"{URL_BASE}/main")
 
 def get_receiver_name(purchase_order: PurchaseOrder, template: str) -> str:
     order_id_parts = purchase_order.id[8:].split("-")
@@ -529,10 +423,15 @@ class AtomyQuick(PurchaseOrderVendorBase):
             from flask import current_app
             config = current_app.config
         self.__config: dict[str, Any] = config
+        self.__browser_url = str(self.__config.get('BROWSER_URL') or '').strip()
+        self.__atomy_login_url = str(
+            self.__config.get('ATOMY_LOGIN_URL') or '').strip()
+        proxy = str(self.__config.get('SOCKS5_PROXY') or '').strip()
+        self.__socks5_proxy = (
+            proxy if '://' in proxy else f'socks5://{proxy}') if proxy else None
         _data_path = self.__config.get('DATA_PATH', '/app/data')
         if not os.path.isabs(_data_path):
             _data_path = os.path.join(os.getcwd(), _data_path)
-        self.__profile_path = os.path.join(_data_path, 'browser_profiles')
         self.__screenshots_path = os.path.join(_data_path, 'po')
         os.makedirs(self.__screenshots_path, exist_ok=True)
         self.__video_path = os.path.join(_data_path, 'po', 'video')
@@ -566,67 +465,46 @@ class AtomyQuick(PurchaseOrderVendorBase):
         #     )
         #     return purchase_order, {}
         self.__purchase_order = purchase_order
+        missing = [name for name, value in (
+            ('BROWSER_URL', self.__browser_url),
+            ('ATOMY_LOGIN_URL', self.__atomy_login_url),
+        ) if not value]
+        if missing:
+            raise RuntimeError(
+                "AtomyQuick requires these settings: " + ", ".join(missing))
         self._logger.debug("Initializing playwright")
-        lock_file = None
         with sync_playwright() as p:
             record_video = self.__config.get('PO_RECORD_VIDEO', False)
             if record_video:
                 os.makedirs(self.__video_path, exist_ok=True)
-            browser: Any = None
             context: Any = None
             try:
-                if self.__config.get('BROWSER_URL'):
-                    self._logger.debug("Connecting to the browser")
+                self._logger.debug("Connecting to the browser")
+                try:
+                    browser = p.chromium.connect(self.__browser_url)
+                except Exception as ws_ex:
+                    self._logger.error(
+                        "Failed to connect to the browser via `connect` (%s). "
+                        "Trying to connect via CDP.",
+                        _redact_browser_url(
+                            str(ws_ex), self.__browser_url))
                     try:
-                        browser = p.chromium.connect(self.__config['BROWSER_URL'])
-                    except Exception:
-                        self._logger.error(
-                            "Failed to connect to the browser via `connect`. "
-                            "Try connecting via CDP.", exc_info=True)
-                        browser = p.chromium.connect_over_cdp(self.__config['BROWSER_URL'])
-                    context = browser.new_context(
-                        no_viewport=True,
-                        record_video_dir=self.__video_path if record_video else None,
-                        record_video_size={"width": 1420, "height": 1080} if record_video else None,
-                    )
-                else:
-                    self._logger.debug("Starting the browser")
-                    username = str(purchase_order.customer.username)
-                    profile_dir = os.path.join(self.__profile_path, username)
-                    os.makedirs(profile_dir, exist_ok=True)
-                    lock_file = open(
-                        os.path.join(self.__profile_path, f"{username}.lock"), 'w')
-                    fcntl.flock(lock_file, fcntl.LOCK_EX)
-                    removed = remove_stale_profile_singletons(profile_dir)
-                    if removed:
-                        self._logger.debug(
-                            "Removed stale Chromium profile locks for %s: %s",
-                            username, ", ".join(removed))
-                    channel = self.__config.get('BROWSER_CHANNEL') or 'chrome'
-                    launch_args = dict(
-                        user_data_dir=profile_dir,
-                        headless=False,
-                        no_viewport=True,
-                        proxy={
-                            "server": f"socks5://{self.__config['SOCKS5_PROXY']}"
-                        } if self.__config.get('SOCKS5_PROXY') else None,
-                        record_video_dir=self.__video_path if record_video else None,
-                        record_video_size={"width": 1420, "height": 1080} if record_video else None,
-                    )
-                    try:
-                        context = p.chromium.launch_persistent_context(
-                            channel=channel, **launch_args)
-                    except Exception as channel_ex:
-                        # On Linux arm64 branded Google Chrome is unavailable and
-                        # only Patchright's bundled Chromium is installed.
-                        error = str(channel_ex)
-                        if channel != 'chrome' or not (
-                                'not found' in error or "doesn't exist" in error):
-                            raise
-                        self._logger.warning(
-                            "Google Chrome is not available (%s). "
-                            "Falling back to bundled Chromium.", error)
-                        context = p.chromium.launch_persistent_context(**launch_args)
+                        browser = p.chromium.connect_over_cdp(
+                            self.__browser_url)
+                    except Exception as cdp_ex:
+                        raise RuntimeError(
+                            "Failed to connect to the atomy-browser service: "
+                            + _redact_browser_url(
+                                str(cdp_ex), self.__browser_url)
+                        ) from None
+                context_args = dict(
+                    no_viewport=True,
+                    record_video_dir=self.__video_path if record_video else None,
+                    record_video_size={"width": 1420, "height": 1080} if record_video else None,
+                )
+                if self.__socks5_proxy:
+                    context_args['proxy'] = {'server': self.__socks5_proxy}
+                context = browser.new_context(**context_args)
                 page = context.pages[0] if context.pages else context.new_page()
             except Exception:
                 if context is not None:
@@ -635,19 +513,10 @@ class AtomyQuick(PurchaseOrderVendorBase):
                     except Exception as close_ex:
                         self._logger.warning(
                             "Failed to close the browser context: %s", close_ex)
-                elif browser is not None:
-                    try:
-                        browser.close()
-                    except Exception as close_ex:
-                        self._logger.warning(
-                            "Failed to close the browser: %s", close_ex)
-                if lock_file is not None:
-                    fcntl.flock(lock_file, fcntl.LOCK_UN)
-                    lock_file.close()
                 raise
             try:
 
-                self.__login(page, purchase_order)
+                self.__login_via_service(context, page, purchase_order)
                 self.__init_quick_order(page)
                 self.__set_purchase_date(page, purchase_order.purchase_date)
                 ordered_products, unavailable_products = self.__add_products(
@@ -714,8 +583,8 @@ class AtomyQuick(PurchaseOrderVendorBase):
                         try:
                             video.save_as(target)
                         except Exception as save_ex:
-                            # Persistent-context videos are finalized on disk
-                            # when the context closes; save_as() may fail with
+                            # Videos are finalized on disk when the context
+                            # closes; save_as() may fail with
                             # TargetClosedError after that.
                             source = video.path()
                             if not os.path.exists(source):
@@ -724,108 +593,99 @@ class AtomyQuick(PurchaseOrderVendorBase):
                         self._logger.info("Video saved to %s", target)
                     except Exception as video_ex:
                         self._logger.warning("Failed to save video: %s", video_ex)
-                if browser is not None:
-                    try:
-                        browser.close()
-                    except Exception as close_ex:
-                        self._logger.warning("Failed to close the browser: %s", close_ex)
-                if lock_file is not None:
-                    fcntl.flock(lock_file, fcntl.LOCK_UN)
-                    lock_file.close()
-
         # Only way to reach here is the retry is needed
         return self.post_purchase_order(purchase_order)
 
-    def __login(self, page: Page, purchase_order: PurchaseOrder):
-        self._logger.info("Logging in as %s", purchase_order.customer.username)
-        page.goto(f"{URL_BASE}/login")
-        # Wait for the login form to be fully rendered before interacting.
-        # A persistent profile may still be authenticated: then the login form
-        # never appears and the site redirects to the main page.
+    def __login_via_service(self, context, page: Page,
+                            purchase_order: PurchaseOrder):
+        """Logs in via the Atomy Login service and injects the session cookies
+        it returns into the browser context, skipping the login form and its
+        Cloudflare Turnstile challenge.
+
+        The service logs in with this browser's User-Agent and proxy: the
+        Cloudflare clearance cookie is bound to both."""
+        username = purchase_order.customer.username
+        self._logger.info(
+            "Logging in as %s via the login service at %s",
+            username, self.__atomy_login_url)
+        user_agent = page.evaluate("() => navigator.userAgent")
+        if not isinstance(user_agent, str) or not user_agent.strip():
+            user_agent = None
+        client = AtomyLoginClient(self.__atomy_login_url, logger=self._logger)
+        video_name = self.__login_video_name(purchase_order)
         try:
-            page.locator("div.login_form").wait_for(state="visible", timeout=10000)
-        except PlaywrightTimeoutError:
-            self._logger.info(
-                "Login form is not shown, the profile is already logged in")
-            if not page.url.startswith(f"{URL_BASE}/main"):
-                page.goto(f"{URL_BASE}/main")
-            page.wait_for_load_state()
-            self._logger.debug("Logged in as %s", purchase_order.customer.username)
-            return
-        # Dismiss any promotional popup that might intercept the login button click
-        close_btn = page.locator('button[layer-role="close-button"]')
-        if close_btn.count() > 0:
-            try:
-                close_btn.first.click(timeout=3000)
-            except Exception:
-                pass
-        page.fill("#login_id", str(purchase_order.customer.username))
-        page.fill("#login_pw", str(purchase_order.customer.password))
-        if not solve_turnstile(page, self._logger):
-            raise AtomyLoginError(
-                username=purchase_order.customer.username,
-                message="Cloudflare Turnstile challenge is not solved")
-        page.click(".login_btn button")
-        # Race: resolve when alert appears OR login form disappears.
-        # Returns 'alert', 'visa' or 'form_gone' so we know which condition
-        # triggered without relying on page.url (which may still be /login
-        # during navigation).
-        # Use specific login-alert IDs to avoid matching promotional/next-page popups.
-        # div#layer_alert   → wrong credentials / inactive account
-        # div#lyr_login_allowance → registration required
-        # div.layer-box with visa message → visa expired, account became consumer
-        visa_box = page.locator(', '.join(
-            f'div.layer-box:has-text("{message}"):visible'
-            for message in MESSAGES_VISA_EXPIRED))
-        for _ in range(LOGIN_ATTEMPTS):
-            triggered = page.wait_for_function(
-                """(visaMessages) => {
-                    const form  = document.querySelector('div.login_form');
-                    if (!form || form.offsetParent === null) return 'form_gone';
-                    const alert = document.querySelector('div#layer_alert, div#lyr_login_allowance');
-                    if (alert && alert.getBoundingClientRect().height > 0) return 'alert';
-                    const visa = Array.from(document.querySelectorAll('div.layer-box'))
-                        .filter(box => box.getBoundingClientRect().height > 0)
-                        .some(box => {
-                            const text = box.textContent.replace(/\\s+/g, ' ').toLowerCase();
-                            return visaMessages.some(m => text.includes(m.toLowerCase()));
-                        });
-                    if (visa) return 'visa';
-                    return false;
-                }""",
-                arg=list(MESSAGES_VISA_EXPIRED),
-                timeout=30000
-            ).json_value()
-            if triggered != 'visa':
-                break
+            session = client.login(
+                username, str(purchase_order.customer.password),
+                user_agent=user_agent,
+                socks5_proxy=self.__socks5_proxy,
+                video_name=video_name)
+        except AtomyLoginServiceError as ex:
+            if video_name:
+                self.__save_login_video(client, video_name, purchase_order)
+            raise PurchaseOrderError(
+                self.__purchase_order, self, str(ex),
+                retry=ex.retryable) from ex
+        except AtomyLoginError:
+            if video_name:
+                self.__save_login_video(client, video_name, purchase_order)
+            raise
+        # No video is reported for a reused session: the service ran no
+        # browser, and a file under the name would be an older login's
+        if session.video:
+            self.__save_login_video(client, session.video, purchase_order)
+        for warning in session.warnings:
+            if warning == 'inactive':
+                self._logger.warning("The account is inactive. Can proceed")
+            elif warning == 'visa_expired':
+                self._logger.warning(
+                    "Visa of %s has expired, the account is converted to "
+                    "consumer. Can proceed", username)
+            else:
+                self._logger.warning(
+                    "The login service reported a warning for %s: %s",
+                    username, warning)
+        if user_agent and session.user_agent != user_agent:
             self._logger.warning(
-                "Visa of %s has expired, the account is converted to consumer. "
-                "Closing the visa renewal notice and proceeding",
-                purchase_order.customer.username)
-            sleep(1)
-            visa_box.locator('[layer-role="close-button"]').click()
-            visa_box.wait_for(state='hidden', timeout=10000)
-            # Closed too early the popup disappears but the login doesn't
-            # redirect. The session is set already so just go on
-            try:
-                page.locator('div.login_form').wait_for(state='hidden', timeout=10000)
-            except PlaywrightTimeoutError:
-                self._logger.warning("Login didn't proceed after closing the visa notice")
-                page.goto(f"{URL_BASE}/main")
-        else:
-            raise AtomyLoginError(
-                username=purchase_order.customer.username,
-                message="Visa expiration notice keeps appearing")
-        if triggered == 'alert':
-            handle_login_alert(purchase_order.customer, page, self._logger)
-            page.locator('div.login_form').wait_for(state='detached', timeout=10000)
+                "The login service logged in with the User-Agent %r while the "
+                "browser has %r: Cloudflare may reject the session",
+                session.user_agent, user_agent)
+        context.add_cookies(session.cookies)
+        page.goto(f"{URL_BASE}/main")
         page.wait_for_load_state()
-        if not page.url.startswith(f"{URL_BASE}/main"):
-            self._logger.debug(
-                "Post-login page is %s, navigating to the main page", page.url)
-            page.goto(f"{URL_BASE}/main")
-            page.wait_for_load_state()
-        self._logger.debug("Logged in as %s", purchase_order.customer.username)
+        login_form = page.locator('div.login_form')
+        if login_form.count() > 0 and login_form.first.is_visible():
+            raise AtomyLoginError(
+                username=username,
+                message="The session returned by the login service was "
+                        "not accepted")
+        self._logger.debug("Logged in as %s", username)
+
+    def __login_video_name(self, purchase_order) -> Optional[str]:
+        """Returns the name the login service is to save the login video
+        under, or None when videos aren't recorded. PO IDs repeat across
+        tenants, which share the login service, so the tenant is a prefix."""
+        if not self.__config.get('PO_RECORD_VIDEO', False):
+            return None
+        tenant = str(self.__config.get('TENANT_NAME') or 'default')
+        name = f"{tenant}.{purchase_order.id}"
+        # The service accepts only letters, digits, '.', '_' and '-', not
+        # starting with '.', up to 100 characters
+        return re.sub(r'[^A-Za-z0-9._-]', '_', name).lstrip('.')[:100] or None
+
+    def __save_login_video(self, client: AtomyLoginClient, name: str,
+                           purchase_order) -> None:
+        """Downloads the login video next to the purchase order's video. A
+        missing video mustn't fail the purchase order, so errors are logged."""
+        target = os.path.join(
+            self.__video_path, f'{purchase_order.id}-login.webm')
+        try:
+            if client.download_video(name, target):
+                self._logger.info("Login video saved to %s", target)
+            else:
+                self._logger.info(
+                    "The login service has no login video %s", name)
+        except Exception as ex:
+            self._logger.warning("Failed to save the login video: %s", ex)
 
     def __init_quick_order(self, page):
         """Initializes the quick order. Doesn't return anything but essential

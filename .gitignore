@@ -86,3 +86,6 @@ temp.json
 .next
 node_modules
 debug_launcher.py
+
+# Local secrets for docker compose
+.env

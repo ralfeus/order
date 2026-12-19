@@ -12,7 +12,7 @@
     "EXPLAIN_TEMPLATE_LOADING": false,
     "DATA_PATH": "data",
     "BROWSER_URL": "",
-    "BROWSER_CHANNEL": "chrome",
+    "ATOMY_LOGIN_URL": "",
     "INVOICE_TEMPLATES_PATH": "invoice_templates",
     "LANGUAGES": ["en", "ua", "ru"],
     "PRODUCT_IMPORT_PERIOD": 300,
