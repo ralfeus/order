@@ -115,13 +115,38 @@ class TestPurchaseOrderVendors(BaseTestCase):
         self.assertEqual(res.status_code, 202)
         self.assertEqual(self._po_vendors(), {'Atomy': 'AtomyQuick', 'AtomyAza': 'AtomyQuick'})
 
-    @patch('app.purchase.routes.api.atomy_login2')
+    @patch('app.purchase.routes.api.validate_credentials', return_value=None)
     def test_validate_skips_non_atomy_suborders(self, login_mock):
         self.login(self.admin.username, '1')
         res = self.client.post('/api/v1/admin/purchase/order/validate',
                                json={'order_id': self.order.id})
         self.assertEqual(res.json['status'], 'success')
         self.assertEqual(login_mock.call_count, 1)
+        self.assertEqual(res.json['checked'], 1)
+
+    @patch('app.purchase.routes.api.validate_credentials', return_value=None)
+    def test_validate_order_without_atomy_suborders(self, login_mock):
+        aza_order = Order(user=self.admin, status=OrderStatus.can_be_paid)
+        self.try_add_entities([aza_order])
+        aza_suborder = Suborder(order=aza_order, subcustomer=self.aza_suborder.subcustomer)
+        self.try_add_entities([aza_suborder])
+        self.try_add_entities([
+            OrderProduct(suborder=aza_suborder, product_id='AtomyAza:0001', quantity=1)])
+        self.login(self.admin.username, '1')
+        res = self.client.post('/api/v1/admin/purchase/order/validate',
+                               json={'order_id': aza_order.id})
+        self.assertEqual(res.json, {'status': 'success', 'checked': 0})
+        login_mock.assert_not_called()
+
+    @patch('app.purchase.routes.api.validate_credentials', return_value=None)
+    def test_validate_without_order(self, login_mock):
+        self.login(self.admin.username, '1')
+        res = self.client.post('/api/v1/admin/purchase/order/validate', json={})
+        self.assertEqual(res.json, {'status': 'success', 'checked': 0})
+        res = self.client.post('/api/v1/admin/purchase/order/validate',
+                               json={'order_id': 'nonexistent'})
+        self.assertEqual(res.json, {'status': 'success', 'checked': 0})
+        login_mock.assert_not_called()
 
     def test_api_default_vendors(self):
         self.login(self.admin.username, '1')

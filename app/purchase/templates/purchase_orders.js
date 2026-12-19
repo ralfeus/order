@@ -192,6 +192,10 @@ function init_table() {
         ]
     });
     g_create_editor.on('open', on_editor_open);
+    g_create_editor.on('close', () => {
+        cancel_po_validation();
+        g_create_editor.message('');
+    });
     g_create_editor.field('recreate_po').input().on('change', on_recreate_po_change);
     g_create_editor.field('order_id').input().on('change', on_order_change);
     g_create_editor.field('company_id').input().on('change', on_company_change);
@@ -503,17 +507,81 @@ function update_status(rows) {
     });
 }
 
-async function validate_po() {
-    var result = await (await fetch('/api/v1/admin/purchase/order/validate', {
-        method: 'post',
-        headers: {'Content-type': 'application/json'},
-        body: JSON.stringify(g_create_editor.get())
-    })).json();
-    if (result.status == 'success') {
-        g_create_editor.message('');
-    } else if (result.status == 'error') {
-        g_create_editor.message(`<span style="color: red;">${result.message}</div>`);
+// Running subcustomer validation of the PO creation form
+var g_po_validation = null;
+
+/**
+ * Cancels the running subcustomer validation. Its result won't be shown.
+ */
+function cancel_po_validation() {
+    if (g_po_validation) {
+        g_po_validation.controller.abort();
+        g_po_validation = null;
     }
+}
+
+function po_validation_message(text, color) {
+    var message = $('<span />').text(text);
+    if (color) {
+        message.css('color', color);
+    }
+    return message.prop('outerHTML');
+}
+
+/**
+ * Validates the subcustomers of the order selected in the PO creation form.
+ * Shows a spinner while validating and the outcome when done.
+ * Selecting another order cancels the running validation.
+ */
+async function validate_po() {
+    var order_id = g_create_editor.field('order_id').val();
+    if (g_po_validation && g_po_validation.order_id == order_id) {
+        // The form fires several change events for the same order
+        return;
+    }
+    cancel_po_validation();
+    if (!order_id) {
+        g_create_editor.message('');
+        return;
+    }
+    var validation = g_po_validation = {
+        order_id: order_id,
+        controller: new AbortController()
+    };
+    g_create_editor.message(
+        '<img src="/static/images/loaderB16.gif" />&nbsp;' +
+        po_validation_message('Validating subcustomers...'));
+    var message;
+    try {
+        var response = await fetch('/api/v1/admin/purchase/order/validate', {
+            method: 'post',
+            headers: {'Content-type': 'application/json'},
+            body: JSON.stringify(g_create_editor.get()),
+            signal: validation.controller.signal
+        });
+        if (!response.ok) {
+            throw new Error('HTTP ' + response.status);
+        }
+        var result = await response.json();
+        if (result.status == 'error') {
+            message = po_validation_message(result.message, 'red');
+        } else if (result.checked) {
+            message = po_validation_message('All subcustomers are valid', 'green');
+        } else {
+            message = po_validation_message('No subcustomers to validate');
+        }
+    } catch (ex) {
+        if (validation.controller.signal.aborted) {
+            return;
+        }
+        message = po_validation_message(
+            "Couldn't validate subcustomers: " + ex.message, 'red');
+    }
+    if (g_po_validation !== validation) {
+        return;
+    }
+    // g_po_validation is kept to skip repeated change events for this order
+    g_create_editor.message(message);
 }
 
 // })()

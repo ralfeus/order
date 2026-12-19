@@ -10,8 +10,8 @@ from flask_security import login_required, roles_required
 from sqlalchemy import or_
 
 from common.utils.atomy import get_bu_place_from_network, get_bu_place_from_page
-from common.utils.atomy_login import AtomyLoginClient, AtomyLoginServiceError
-from common.exceptions import AtomyLoginError, HTTPError, SubcustomerParseError
+from common.utils.atomy_login import validate_credentials
+from common.exceptions import HTTPError, SubcustomerParseError
 
 from app import db
 from app.orders import bp_api_admin, bp_api_user
@@ -171,24 +171,16 @@ def validate_subcustomer():
         subcustomer, _is_new = parse_subcustomer(payload["subcustomer"])
     except SubcustomerParseError as ex:
         return jsonify({"result": "failure", "message": str(ex)})
-    login_url = str(current_app.config.get("ATOMY_LOGIN_URL") or "").strip()
-    if not login_url:
-        current_app.logger.error("ATOMY_LOGIN_URL isn't set: can't validate subcustomers")
-        return jsonify({
-            "result": "failure",
-            "message": "The Atomy login service isn't configured",
-        })
-    try:
-        # A successful login (HTTP 200) means the subcustomer is valid
-        AtomyLoginClient(login_url, logger=current_app.logger).login(
-            subcustomer.username, subcustomer.password,
-            socks5_proxy=current_app.config.get("SOCKS5_PROXY"),
-            reuse=True)
-        return jsonify({"result": "success"})
-    except (AtomyLoginError, AtomyLoginServiceError) as ex:
+    error = validate_credentials(
+        current_app.config.get("ATOMY_LOGIN_URL"),
+        subcustomer.username, subcustomer.password,
+        socks5_proxy=current_app.config.get("SOCKS5_PROXY"),
+        logger=current_app.logger)
+    if error:
         current_app.logger.info(
-            "Couldn't validate subcustomer %s: %s", subcustomer.username, ex)
-        return jsonify({"result": "failure", "message": ex.message or str(ex)})
+            "Couldn't validate subcustomer %s: %s", subcustomer.username, error)
+        return jsonify({"result": "failure", "message": error})
+    return jsonify({"result": "success"})
 
 
 def _invoke_node_api(path, method="get", data={}):

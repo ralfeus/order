@@ -220,3 +220,23 @@ class AtomyLoginClient:
                     os.unlink(tmp_path)
                 except FileNotFoundError:
                     pass
+
+
+def validate_credentials(login_url: Optional[str], username: str, password: str,
+                         socks5_proxy: Optional[str] = None,
+                         logger: logging.Logger = logging.root) -> Optional[str]:
+    """Checks Atomy credentials by logging in via the login service.
+
+    The credentials are valid only if the login succeeds (HTTP 200); any other
+    outcome, including a service failure, means they couldn't be validated.
+
+    :returns: None if the credentials are valid, otherwise the reason"""
+    login_url = (login_url or '').strip()
+    if not login_url:
+        return "The Atomy login service isn't configured"
+    try:
+        AtomyLoginClient(login_url, logger=logger).login(
+            username, password, socks5_proxy=socks5_proxy, reuse=True)
+        return None
+    except (AtomyLoginError, AtomyLoginServiceError) as ex:
+        return ex.message or str(ex)

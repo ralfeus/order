@@ -19,8 +19,8 @@ from app.purchase.models import Company, PurchaseOrder, PurchaseOrderStatus
 from app.purchase.validators.purchase_order import PurchaseOrderValidator
 from app.purchase.po_manager import NoPurchaseOrderVendorError, create_purchase_orders, \
     get_default_vendor_id
-from common.exceptions import AtomyLoginError, PurchaseOrderError
-from common.utils.atomy import atomy_login2
+from common.exceptions import PurchaseOrderError
+from common.utils.atomy_login import validate_credentials
 
 from app.purchase.models.vendor_manager import PurchaseOrderVendorManager
 
@@ -202,21 +202,29 @@ def validate_po_input():
     payload = request.get_json()
     if payload is None:
         abort(400)
-    message = ''
-    if payload.get('order_id'):
-        order = db.session.get(Order, payload['order_id'])
-        if order is not None:
-            error_subcustomers = []
-            # Suborders of other vendors are purchased with the company account
-            for suborder in [s for s in order.suborders if s.vendor == DEFAULT_VENDOR]:
-                try:
-                    atomy_login2(suborder.subcustomer.username,
-                                suborder.subcustomer.password)
-                except AtomyLoginError:
-                    current_app.logger.info("Couldn't validate subcustomer %s", payload)
-                    error_subcustomers.append(suborder.subcustomer.username)
-            if len(error_subcustomers) > 0:
-                message = "Couldn't validate subcustomers: " + ','.join(error_subcustomers)
-    if message:
-        return jsonify({'status': 'error', 'message': message})
-    return jsonify({'status': 'success'})
+    error_subcustomers = []
+    checked = 0
+    order = db.session.get(Order, payload['order_id']) \
+        if payload.get('order_id') else None
+    if order is not None:
+        # Suborders of other vendors are purchased with the company account
+        for suborder in [s for s in order.suborders if s.vendor == DEFAULT_VENDOR]:
+            subcustomer = suborder.subcustomer
+            checked += 1
+            error = validate_credentials(
+                current_app.config.get('ATOMY_LOGIN_URL'),
+                subcustomer.username, subcustomer.password,
+                socks5_proxy=current_app.config.get('SOCKS5_PROXY'),
+                logger=current_app.logger)
+            if error:
+                current_app.logger.info(
+                    "Couldn't validate subcustomer %s: %s", subcustomer.username, error)
+                error_subcustomers.append(subcustomer.username)
+    # `checked` is the number of subcustomers whose credentials were checked
+    if error_subcustomers:
+        return jsonify({
+            'status': 'error',
+            'message': "Couldn't validate subcustomers: " + ','.join(error_subcustomers),
+            'checked': checked,
+        })
+    return jsonify({'status': 'success', 'checked': checked})

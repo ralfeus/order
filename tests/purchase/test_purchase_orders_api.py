@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from app.models.address import Address
 from datetime import datetime
 
@@ -122,7 +122,29 @@ class TestPurchaseOrdersApi(BaseTestCase):
         )
         self.assertEqual(res.json['status'], 409)
 
-    def test_validate_order_subcustomers(self):
+    @patch('common.utils.atomy_login.requests.post')
+    def test_validate_order_subcustomers(self, mock_post):
+        # The app is shared between tests: restore its config afterwards
+        config_patch = patch.dict(self.app.config, {
+            'ATOMY_LOGIN_URL': 'http://atomy-login:8000',
+            'SOCKS5_PROXY': 'proxy.local:1080',
+        })
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+
+        def login_service(url, json, timeout):
+            response = MagicMock()
+            if json['username'] == '23426444':
+                response.status_code = 200
+                response.json.return_value = {
+                    'cookies': [{'name': 'JSESSIONID', 'value': 'abc'}],
+                    'userAgent': 'Mozilla/5.0 Test'}
+            else:
+                response.status_code = 401
+                response.json.return_value = {
+                    'error': 'invalid_credentials', 'message': 'Wrong password'}
+            return response
+        mock_post.side_effect = login_service
         gen_id = f'{__name__}-{int(datetime.now().timestamp())}'
         gen_int_id = int(datetime.now().timestamp())
         self.try_add_entities([
@@ -150,6 +172,7 @@ class TestPurchaseOrdersApi(BaseTestCase):
         }))
         self.assertEqual(res.json['status'], 'error')
         self.assertIn('test,test1', res.json['message'])
+        self.assertEqual(res.json['checked'], 2)
         res = self.client.post('/api/v1/admin/purchase/order/validate',
             json={
                 'address_id': None,
@@ -159,6 +182,22 @@ class TestPurchaseOrdersApi(BaseTestCase):
                 'vendor':  None
         })
         self.assertEqual(res.get_json()['status'], 'success')
+        self.assertEqual(res.get_json()['checked'], 1)
+        payload = mock_post.call_args.kwargs['json']
+        self.assertEqual(payload['username'], '23426444')
+        self.assertEqual(payload['password'], 'atomy#01')
+        self.assertEqual(payload['socks5Proxy'], 'socks5://proxy.local:1080')
+
+        # A login service failure means the subcustomer isn't validated
+        mock_post.side_effect = None
+        mock_post.return_value = MagicMock(status_code=503)
+        mock_post.return_value.json.return_value = {
+            'error': 'browser_unavailable', 'message': 'No browser'}
+        res = self.client.post('/api/v1/admin/purchase/order/validate',
+                               json={'order_id': gen_id + '2'})
+        self.assertEqual(res.get_json()['status'], 'error')
+        self.assertIn('23426444', res.get_json()['message'])
+        self.assertEqual(res.get_json()['checked'], 1)
 
     @patch('app.purchase.jobs.post_purchase_orders')
     def test_repost_purchase_order(self, po_mock):

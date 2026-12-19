@@ -345,3 +345,45 @@ class AtomyLoginClientDownloadVideoTest(BaseTestCase):
         AtomyLoginClient('http://atomy-login:8000').download_video(
             'kon.PO-1', target)
         self.assertTrue(os.path.isfile(target))
+
+
+@patch('common.utils.atomy_login.requests.post')
+class ValidateCredentialsTest(BaseTestCase):
+    def test_valid_credentials(self, mock_post):
+        from common.utils.atomy_login import validate_credentials
+        mock_post.return_value = make_response(body=session_body())
+        self.assertIsNone(validate_credentials(
+            'http://atomy-login:8000', 'u123', 'secret', socks5_proxy='host:1080'))
+        payload = mock_post.call_args.kwargs['json']
+        self.assertEqual(payload['username'], 'u123')
+        self.assertEqual(payload['password'], 'secret')
+        self.assertEqual(payload['socks5Proxy'], 'socks5://host:1080')
+        self.assertTrue(payload['reuse'])
+        self.assertNotIn('userAgent', payload)
+
+    def test_any_non_200_is_invalid(self, mock_post):
+        from common.utils.atomy_login import validate_credentials
+        for status, error in (
+            (401, 'invalid_credentials'), (409, 'registration_required'),
+            (422, 'captcha_failed'), (422, 'login_failed'),
+            (503, 'browser_unavailable'), (504, 'login_timeout'),
+            (500, 'internal_error'), (400, 'invalid_request'),
+        ):
+            with self.subTest(status=status, error=error):
+                mock_post.return_value = make_response(
+                    status=status, body={'error': error, 'message': f'msg {error}'})
+                self.assertEqual(
+                    validate_credentials('http://atomy-login:8000', 'u123', 'bad'),
+                    f'msg {error}')
+
+    def test_unreachable_service_is_invalid(self, mock_post):
+        from common.utils.atomy_login import validate_credentials
+        mock_post.side_effect = requests.ConnectionError('refused')
+        self.assertIn('refused', validate_credentials(
+            'http://atomy-login:8000', 'u123', 'secret'))
+
+    def test_service_not_configured(self, mock_post):
+        from common.utils.atomy_login import validate_credentials
+        self.assertEqual(validate_credentials('  ', 'u123', 'secret'),
+                         "The Atomy login service isn't configured")
+        mock_post.assert_not_called()
