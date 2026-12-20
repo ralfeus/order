@@ -36,7 +36,6 @@ from app.purchase.models import PurchaseOrderStatus
 from . import PurchaseOrderVendorBase
 
 URL_BASE = "https://kr.atomy.com"
-URL_NETWORK_MANAGER = "http://localhost:5001"
 URL_SUFFIX = "_siteId=kr&_deviceType=pc&locale=ko-KR"
 ERROR_BAD_ACCOUNT = "Unverified distributor cannot purchase."
 ERROR_ADDRESS_EXISTS = "The same shipping address is already registered."

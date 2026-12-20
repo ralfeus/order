@@ -97,7 +97,7 @@ class TestStartBuilderDockerUnavailable(unittest.TestCase):
 
         self.client.get('/api/v1/builder/start')
 
-        _, kwargs = mock_client.containers.run.call_args
+        _, kwargs = mock_client.containers.create.call_args
         self.assertTrue(
             kwargs.get('auto_remove'),
             "Container must be started with auto_remove=True so it is cleaned up after execution",
@@ -117,6 +117,80 @@ class TestStartBuilderDockerUnavailable(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
         self.assertEqual(data['status'], 'already running')
+
+
+class TestBuilderContainer(unittest.TestCase):
+    """The builder logs in via the Atomy Login service, so its containers need
+    the service URL and the networks the service is reachable on. The
+    networks are connected before the container starts, so the builder
+    doesn't log in before it can reach the service."""
+
+    def setUp(self):
+        self.client = _flask_app.test_client()
+        self.docker = MagicMock()
+        self.docker.containers.get.side_effect = docker.errors.NotFound('not found')
+        self.container = self.docker.containers.create.return_value
+        self.events = []
+        self.docker.networks.get.side_effect = lambda name: self._network(name)
+        self.container.start.side_effect = lambda: self.events.append('start')
+        patches = [
+            patch('network_manager.network_manager._test_db_connection', return_value=True),
+            patch('network_manager.network_manager._get_builder_container', return_value=None),
+            patch('network_manager.network_manager.sleep'),
+            patch('network_manager.network_manager.docker.from_env', return_value=self.docker),
+            patch('network_manager.network_manager.BUILDER_NETWORK', 'order'),
+            patch('network_manager.network_manager.BUILDER_EXTRA_NETWORKS', ['atomy']),
+            patch.dict('network_manager.network_manager.environ',
+                       {'ATOMY_LOGIN_URL': 'http://atomy-login:8000'}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _network(self, name):
+        network = MagicMock()
+        network.connect.side_effect = lambda container: self.events.append(f'connect {name}')
+        return network
+
+    def _assert_builder_container(self):
+        kwargs = self.docker.containers.create.call_args.kwargs
+        self.assertEqual(kwargs['environment']['ATOMY_LOGIN_URL'], 'http://atomy-login:8000')
+        self.assertEqual(kwargs['network'], 'order')
+        self.assertEqual(self.events, ['connect atomy', 'start'])
+
+    def test_full_build_gets_login_service_and_networks(self):
+        response = self.client.get('/api/v1/builder/start')
+
+        self.assertEqual(response.get_json()['status'], 'started')
+        self._assert_builder_container()
+        self.assertTrue(self.docker.containers.create.call_args.kwargs['auto_remove'])
+
+    def test_node_update_gets_login_service_and_networks(self):
+        response = self.client.post('/api/v1/node/S123/update')
+
+        self.assertEqual(response.get_json()['status'], 'success')
+        self._assert_builder_container()
+        self.assertEqual(self.docker.containers.create.call_args.kwargs['name'],
+                         'network-builder-S123')
+
+    def test_container_removed_when_network_connect_fails(self):
+        """A container that can't reach the login service is useless"""
+        self.docker.networks.get.side_effect = docker.errors.NotFound('no atomy')
+
+        response = self.client.get('/api/v1/builder/start')
+
+        self.assertEqual(response.get_json()['status'], "couldn't start")
+        self.container.remove.assert_called_once_with(force=True)
+        self.container.start.assert_not_called()
+
+
+class TestExtraNetworksSetting(unittest.TestCase):
+
+    def test_parses_comma_separated_list(self):
+        parse = network_manager.network_manager._parse_networks
+        self.assertEqual(parse(' atomy, other ,,'), ['atomy', 'other'])
+        self.assertEqual(parse(''), [])
+        self.assertEqual(parse(None), [])
 
 
 class TestGetNodeBranches(unittest.TestCase):

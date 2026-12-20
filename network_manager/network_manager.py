@@ -23,7 +23,46 @@ BUILDER_CONTAINER_NAME = 'network-builder'
 BUILDER_IMAGE = environ.get('BUILDER_IMAGE', 'ralfeus/network-builder:stable')
 BUILDER_NETWORK = environ.get('BUILDER_NETWORK', 'order')
 
+
+def _parse_networks(value: str | None) -> list[str]:
+    """Parses a comma-separated list of Docker network names"""
+    return [name.strip() for name in (value or '').split(',') if name.strip()]
+
+
+#: Networks the builder is connected to in addition to BUILDER_NETWORK, e.g.
+#: the one the Atomy Login service is on
+BUILDER_EXTRA_NETWORKS = _parse_networks(environ.get('BUILDER_EXTRA_NETWORKS'))
+
 logging.getLogger('neo4j').setLevel(logging.INFO)
+
+
+def _run_builder(client, name: str, command: list[str], **kwargs):
+    """Starts a builder container.
+
+    The container is connected to BUILDER_EXTRA_NETWORKS before it starts, so
+    the builder can reach the Atomy Login service from its first login.
+    A container that can't be connected is removed."""
+    container = client.containers.create(
+        BUILDER_IMAGE,
+        command=command,
+        name=name,
+        environment={
+            'NEO4J_URL': environ.get('NEO4J_URL', ''),
+            'SOCKS5_PROXY': environ.get('SOCKS5_PROXY', ''),
+            'ATOMY_LOGIN_URL': environ.get('ATOMY_LOGIN_URL', ''),
+        },
+        network=BUILDER_NETWORK,
+        extra_hosts={'host.docker.internal': 'host-gateway'},
+        **kwargs,
+    )
+    try:
+        for network in BUILDER_EXTRA_NETWORKS:
+            client.networks.get(network).connect(container)
+    except docker.errors.DockerException:
+        container.remove(force=True)
+        raise
+    container.start()
+    return container
 
 
 def _get_builder_container():
@@ -94,8 +133,9 @@ def start_builder():
 
         root = request.args.get('root') or 'S5832131'
         verbosity = ['-vv'] if environ.get('BUILDER_LOG_LEVEL') == 'DEBUG' else []
-        client.containers.run(
-            BUILDER_IMAGE,
+        _run_builder(
+            client,
+            name=BUILDER_CONTAINER_NAME,
             command=[
                 '--user', 'S5832131',
                 '--password', 'mkk03020529!!',
@@ -106,15 +146,7 @@ def start_builder():
                 '--socks5_proxy', environ.get('SOCKS5_PROXY') or '',
                 '--repeat',
             ] + verbosity,
-            name=BUILDER_CONTAINER_NAME,
-            environment={
-                'NEO4J_URL': environ.get('NEO4J_URL', ''),
-                'SOCKS5_PROXY': environ.get('SOCKS5_PROXY', ''),
-            },
-            network=BUILDER_NETWORK,
-            extra_hosts={'host.docker.internal': 'host-gateway'},
             volumes={'builder-output': {'bind': '/app/output', 'mode': 'rw'}},
-            detach=True,
             auto_remove=True,
         )
         logging.info("Started builder container %s", BUILDER_CONTAINER_NAME)
@@ -290,22 +322,15 @@ def update_node_from_atomy(node_id):
             old.remove(force=True)
         except docker.errors.NotFound:
             pass
-        client.containers.run(
-            BUILDER_IMAGE,
+        _run_builder(
+            client,
+            name=container_name,
             command=[
                 '--user', 'S5832131',
                 '--password', 'mkk03020529!!',
                 '--max-threads', '50',
                 '--root', node_id,
             ],
-            name=container_name,
-            environment={
-                'NEO4J_URL': environ.get('NEO4J_URL', ''),
-                'SOCKS5_PROXY': environ.get('SOCKS5_PROXY', ''),
-            },
-            network=BUILDER_NETWORK,
-            extra_hosts={'host.docker.internal': 'host-gateway'},
-            detach=True,
         )
         return {'status': 'success'}, 200
     except Exception as e:
