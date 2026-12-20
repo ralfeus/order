@@ -14,7 +14,6 @@ Jinja2>=3.1.2
 lxml
 more_itertools
 mysqlclient==2.2.4
-neomodel
 openpyxl==3.0.10
 pandas
 patchright==1.64.4
