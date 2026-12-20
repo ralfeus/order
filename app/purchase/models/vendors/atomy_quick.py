@@ -13,8 +13,9 @@ from app.purchase.models.company import Company
 from app.purchase.models.purchase_order import PurchaseOrder
 # from app.orders.models.subcustomer import Subcustomer
 from app.tools import get_html, try_perform
-from common.utils.atomy import atomy_login2
-from common.utils.atomy_login import AtomyLoginClient, AtomyLoginServiceError
+from common.utils import invoke_curl
+from common.utils.atomy_login import (
+    AtomyLoginClient, AtomyLoginServiceError, AtomySession)
 from datetime import date, datetime, timedelta
 import json
 import logging
@@ -1291,11 +1292,9 @@ class AtomyQuick(PurchaseOrderVendorBase):
 
     def update_purchase_order_status(self, purchase_order: PurchaseOrder):
         self._logger.info("Updating %s status", purchase_order.id)
-        self._logger.debug("Logging in as %s", purchase_order.customer.username)
-        session = [{"Cookie": atomy_login2(
+        session = self.__get_status_session(
             purchase_order.customer.username,
-            purchase_order.customer.password
-        )}]
+            purchase_order.customer.password)
         self._logger.debug("Getting POs from Atomy...")
         vendor_purchase_orders = self.__get_purchase_orders(session)
         self._logger.debug("Got %s POs", len(vendor_purchase_orders))
@@ -1314,10 +1313,9 @@ class AtomyQuick(PurchaseOrderVendorBase):
                                       purchase_orders: list[PurchaseOrder]):
         self._logger.info("Updating %s POs status", len(purchase_orders))
         self._logger.debug("Attempting to log in as %s...", subcustomer.name)
-        session = [{"Cookie": atomy_login2(
+        session = self.__get_status_session(
             purchase_orders[0].customer.username,
-            purchase_orders[0].customer.password
-        )}]
+            purchase_orders[0].customer.password)
         self._logger.debug("Getting subcustomer's POs")
         vendor_purchase_orders = self.__get_purchase_orders(session)
         self._logger.debug("Got %s POs", len(vendor_purchase_orders))
@@ -1340,12 +1338,39 @@ class AtomyQuick(PurchaseOrderVendorBase):
                     o["id"],
                 )
 
-    def __get_purchase_orders(self, session_headers: list[dict[str, str]]):
+    def __get_status_session(self, username: str, password: str
+                             ) -> AtomySession:
+        """Logs in via the Atomy Login service to read the order list.
+
+        No browser is involved, so a session the service obtained earlier is
+        reused.
+
+        :raises AtomyLoginError: if the credentials are rejected
+        :raises AtomyLoginServiceError: if the login service fails"""
+        self._logger.debug(
+            "Logging in as %s via the login service at %s",
+            username, self.__atomy_login_url)
+        return AtomyLoginClient(self.__atomy_login_url, logger=self._logger) \
+            .login(username, str(password),
+                   socks5_proxy=self.__socks5_proxy, reuse=True)
+
+    def __get_purchase_orders(self, session: AtomySession):
+        """Gets the order list with the session's cookies. The Cloudflare
+        clearance cookie is bound to the User-Agent and the exit IP it was
+        obtained with, so the page is requested with the session's
+        User-Agent and the same proxy."""
         self._logger.debug("Getting purchase orders")
+        # curl's --socks5 takes host:port without a scheme
+        curl_proxy = (self.__socks5_proxy or '').split('://', 1)[-1]
         res = get_html(
             url=f"{URL_BASE}/mypage/orderList?"
             + "psearchMonth=12&startDate=&endDate=&orderStatus=all&pageIdx=2&rowsPerPage=100",
-            headers=session_headers + [{"Cookie": "KR_language=en"}],
+            headers=[{"Cookie": session.cookie_header},
+                     {"Cookie": "KR_language=en"}],
+            get_data=lambda url, raw_data, headers: invoke_curl(
+                url, raw_data, headers,
+                socks5_proxy=curl_proxy,
+                user_agent=session.user_agent),
         )
 
         orders = []

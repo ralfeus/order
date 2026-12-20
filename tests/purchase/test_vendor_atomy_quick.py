@@ -347,10 +347,12 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         with self.assertRaises(PurchaseOrderError):
             AtomyQuick(config=current_app.config).post_purchase_order(po)
 
-    @patch("app.purchase.models.vendors.atomy_quick.atomy_login2",
-           return_value="fake_cookie=value")
+    @patch("app.purchase.models.vendors.atomy_quick.AtomyLoginClient")
     @patch("app.purchase.models.vendors.atomy_quick.get_html", side_effect=get_html)
-    def test_get_po_status(self, mock_get_html, mock_atomy_login):
+    def test_get_po_status(self, mock_get_html, mock_client_cls):
+        mock_client_cls.return_value.login.return_value = AtomySession(
+            cookies=[{'name': 'JSESSIONID', 'value': 'abc'}],
+            user_agent='UA', cookie_header='JSESSIONID=abc')
         subcustomer = Subcustomer(username="40697460", password="Magnit135!")
         suborder = Suborder(order=Order())
         po = p.PurchaseOrder(
@@ -359,10 +361,9 @@ class TestPurchaseOrdersVendorAtomyQuick(BaseTestCase):
         self.try_add_entities([subcustomer, suborder, po])
         AtomyQuick(config=current_app.config).update_purchase_order_status(po)
 
-    @patch("app.purchase.models.vendors.atomy_quick.atomy_login2",
-           return_value="fake_cookie=value")
+    @patch("app.purchase.models.vendors.atomy_quick.AtomyLoginClient")
     @patch("app.purchase.models.vendors.atomy_quick.get_html")
-    def test_get_po_status_missing_status_element(self, mock_get_html, mock_atomy_login):
+    def test_get_po_status_missing_status_element(self, mock_get_html, mock_client_cls):
         """Orders whose <li> has no status element must be skipped, not raise IndexError."""
         from lxml.etree import fromstring
         from common.exceptions import NoPurchaseOrderError
@@ -1186,3 +1187,111 @@ class TestAtomyQuickUpdateAddressName(BrowserTestCase):
             with self.subTest(name=name, shown=shown):
                 self.assertEqual(
                     bool(masked_text_pattern(name).search(shown)), expected)
+
+
+ORDER_LIST_HTML = '''
+    <div class="my_odr_gds">
+        <ul>
+        <li>
+            <input type="hidden" name="hSaleNum" value="V-1"/>
+            <span class="m-stat">Shipping</span>
+        </li>
+        <li>
+            <input type="hidden" name="hSaleNum" value="V-2"/>
+            <span class="m-stat">Order Completed</span>
+        </li>
+        </ul>
+    </div>'''
+
+
+class TestAtomyQuickStatusUpdateUnit(_LoginServiceHelpers, BaseTestCase):
+    """PO status update logs in via the Atomy Login service and requests the
+    order list with the session's cookies, User-Agent and proxy."""
+
+    def _make_status_po(self, vendor_po_id, username='u123', password='secret'):
+        po = MagicMock()
+        po.vendor_po_id = vendor_po_id
+        po.customer = SimpleNamespace(username=username, password=password)
+        return po
+
+    def _run(self, action, config=None, curl_result=(ORDER_LIST_HTML, 'HTTP/2 200 OK'),
+             login_side_effect=None):
+        vendor = AtomyQuick(config=config or self._config())
+        session = self._make_session(cookie_header='JSESSIONID=abc')
+        with patch('app.purchase.models.vendors.atomy_quick.AtomyLoginClient') \
+                as client_cls, \
+             patch('app.purchase.models.vendors.atomy_quick.invoke_curl',
+                   return_value=curl_result) as curl:
+            if login_side_effect is not None:
+                client_cls.return_value.login.side_effect = login_side_effect
+            else:
+                client_cls.return_value.login.return_value = session
+            result = action(vendor)
+            return result, client_cls, curl
+
+    def test_single_po_status_via_login_service(self):
+        po = self._make_status_po('V-1')
+        result, client_cls, curl = self._run(
+            lambda v: v.update_purchase_order_status(po),
+            config=self._config(SOCKS5_PROXY='proxy:1080'))
+        self.assertIs(result, po)
+        po.set_status.assert_called_once_with(p.PurchaseOrderStatus.paid)
+        client_cls.assert_called_once_with(self.LOGIN_URL, logger=ANY)
+        client_cls.return_value.login.assert_called_once_with(
+            'u123', 'secret', socks5_proxy='socks5://proxy:1080', reuse=True)
+        curl.assert_called_once()
+        args, kwargs = curl.call_args
+        self.assertIn('/mypage/orderList', args[0])
+        headers = args[2]
+        self.assertIn({'Cookie': 'JSESSIONID=abc'}, headers)
+        self.assertIn({'Cookie': 'KR_language=en'}, headers)
+        self.assertEqual(kwargs['user_agent'], self.USER_AGENT)
+        # curl's --socks5 takes host:port without a scheme
+        self.assertEqual(kwargs['socks5_proxy'], 'proxy:1080')
+
+    def test_no_proxy_is_sent_as_direct_connection(self):
+        po = self._make_status_po('V-1')
+        _, client_cls, curl = self._run(
+            lambda v: v.update_purchase_order_status(po),
+            config=self._config(SOCKS5_PROXY=''))
+        client_cls.return_value.login.assert_called_once_with(
+            'u123', 'secret', socks5_proxy=None, reuse=True)
+        self.assertEqual(curl.call_args.kwargs['socks5_proxy'], '')
+
+    def test_single_po_not_found(self):
+        from common.exceptions import NoPurchaseOrderError
+        po = self._make_status_po('V-404')
+        with self.assertRaises(NoPurchaseOrderError):
+            self._run(lambda v: v.update_purchase_order_status(po))
+        po.set_status.assert_not_called()
+
+    def test_multiple_pos_status_via_login_service(self):
+        po1 = self._make_status_po('V-1')
+        po2 = self._make_status_po('V-2')
+        _, client_cls, curl = self._run(
+            lambda v: v.update_purchase_orders_status(
+                SimpleNamespace(name='Sub'), [po1, po2]))
+        po1.set_status.assert_called_once_with(p.PurchaseOrderStatus.paid)
+        po2.set_status.assert_called_once_with(p.PurchaseOrderStatus.delivered)
+        client_cls.return_value.login.assert_called_once()
+        self.assertEqual(curl.call_args.kwargs['user_agent'], self.USER_AGENT)
+
+    def test_rejected_credentials_raise_login_error(self):
+        po = self._make_status_po('V-1')
+        error = AtomyLoginError(username='u123', message='Wrong password')
+        with self.assertRaises(AtomyLoginError):
+            self._run(lambda v: v.update_purchase_order_status(po),
+                      login_side_effect=error)
+        with self.assertRaises(AtomyLoginError):
+            self._run(lambda v: v.update_purchase_orders_status(
+                          SimpleNamespace(name='Sub'), [po]),
+                      login_side_effect=error)
+        po.set_status.assert_not_called()
+
+    def test_login_service_failure_propagates(self):
+        po = self._make_status_po('V-1')
+        with self.assertRaises(AtomyLoginServiceError):
+            self._run(lambda v: v.update_purchase_orders_status(
+                          SimpleNamespace(name='Sub'), [po]),
+                      login_side_effect=AtomyLoginServiceError('down'))
+        po.set_status.assert_not_called()
