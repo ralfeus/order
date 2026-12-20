@@ -13,18 +13,6 @@
         "OM_APP_NAME": "order_master",
         "OM_CONFIG_FILE": "config-default.json"
       }
-    },
-    {
-      "name": "Network Manager",
-      "runtimeExecutable": "flask",
-      "runtimeArgs": ["run", "--host", "0.0.0.0", "--port", "5001"],
-      "port": 5001,
-      "cwd": "network_builder",
-      "env": {
-        "FLASK_APP": "netman_app",
-        "FLASK_ENV": "development",
-        "FLASK_DEBUG": "1"
-      }
     }
   ]
 }
