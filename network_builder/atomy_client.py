@@ -7,7 +7,7 @@ from typing import Callable, Optional
 
 import common.utils.logging as logging
 from common.utils import get_json
-from common.utils.atomy import atomy_login2
+from common.utils.atomy_login import AtomyLoginClient, AtomySession
 from common.exceptions import AtomyLoginError, HTTPError
 from nb_exceptions import NoParentException
 
@@ -29,16 +29,26 @@ _EMERGENCY_COOLDOWN = timedelta(seconds=4)
 
 
 class TokenManager:
-    """Manages Atomy JWT tokens per user with rate-limiting and auto-relogin.
+    """Manages Atomy sessions per user with rate-limiting and auto-relogin.
 
-    Each user gets one cached token that is rate-limited to avoid hitting
-    Atomy's throttle. On login failure the caller is expected to walk up
-    the parent-auth chain (handled by AtomyClient).
+    Sessions come from the Atomy Login service. Each user gets one cached
+    session that is rate-limited to avoid hitting Atomy's throttle. On login
+    failure the caller is expected to walk up the parent-auth chain (handled
+    by AtomyClient).
     """
 
-    def __init__(self, socks5_proxy: str = '') -> None:
+    def __init__(self, login_client: AtomyLoginClient, socks5_proxy: str = '') -> None:
+        """
+        :param login_client: client of the Atomy Login service.
+        :param socks5_proxy: SOCKS5 proxy the service logs in through. It must
+            be the one the tree requests use: the Cloudflare clearance cookie
+            is bound to the exit IP.
+        """
+        self._login_client = login_client
         self._tokens: dict = {}
         self._locks: dict[str, threading.Lock] = {}
+        #: Users whose session Atomy rejected: the service must not reuse it
+        self._expired: set[str] = set()
         self._socks5_proxy = socks5_proxy
         self._logger = logging.getLogger(self.__class__.__name__)
 
@@ -46,13 +56,14 @@ class TokenManager:
     # Public interface
     # ------------------------------------------------------------------
 
-    def get_token(self, username: str, password: str) -> str:
-        """Returns the JSESSIONID cookie string for *username*.
+    def get_session(self, username: str, password: str) -> AtomySession:
+        """Returns the Atomy session for *username*.
 
         Blocks until the per-user cooldown has elapsed so that we never
         hit Atomy's rate limit.
 
-        :raises AtomyLoginError: when the login request itself fails.
+        :raises AtomyLoginError: when Atomy rejects the credentials.
+        :raises AtomyLoginServiceError: when the login service fails.
         """
         self._ensure_lock(username)
         with self._locks[username]:
@@ -67,13 +78,14 @@ class TokenManager:
             self._logger.debug("Releasing token for %s at %s", username, datetime.now())
             token['last_used'] = datetime.now()
             token['usage_count'] += 1
-        return self._tokens[username]['token']
+        return self._tokens[username]['session']
 
     def invalidate(self, username: str) -> None:
-        """Marks a token as expired so the next call re-logs in."""
+        """Marks a session as expired so the next call logs in anew."""
         self._ensure_lock(username)
         with self._locks[username]:
             self._tokens[username] = None
+            self._expired.add(username)
 
     def set_cooldown(self, username: str) -> None:
         """Applies an emergency cooldown when Atomy signals rate-limiting."""
@@ -91,16 +103,20 @@ class TokenManager:
             self._locks[username] = threading.Lock()
 
     def _login(self, username: str, password: str, locked: bool = False) -> None:
-        """Calls Atomy login and stores the resulting token."""
+        """Gets a session from the login service and stores it."""
         if not locked:
             self._locks[username].acquire()
+        session = self._login_client.login(
+            username, password, socks5_proxy=self._socks5_proxy,
+            reuse=username not in self._expired)
+        self._expired.discard(username)
         self._tokens[username] = {
             'id': username,
-            'token': atomy_login2(username, password, socks5_proxy=self._socks5_proxy),
+            'session': session,
             'last_used': datetime.now() - _COOLDOWN,
             'usage_count': 0,
         }
-        self._logger.debug("Token set for %s", username)
+        self._logger.debug("Session set for %s", username)
         if not locked:
             self._locks[username].release()
 
@@ -125,7 +141,8 @@ class AtomyClient:
         """
         self._token_manager = token_manager
         self._get_parent_auth = get_parent_auth
-        self._socks5_proxy = socks5_proxy
+        # curl's --socks5 takes host:port without a scheme
+        self._socks5_proxy = socks5_proxy.split('://', 1)[-1]
         self._logger = logging.getLogger(self.__class__.__name__)
 
     _HTTP_RETRIES = 3
@@ -144,13 +161,16 @@ class AtomyClient:
         http_retries_left = self._HTTP_RETRIES
         while True:
             try:
-                token_cookie, user = self._authenticate(auth)
+                session, user = self._authenticate(auth)
                 if user != auth[0]:
                     self._logger.debug("Parent creds (%s) used for node %s", user, node_id)
+                # The Cloudflare clearance cookie is bound to the User-Agent
+                # and the exit IP it was obtained with
                 members = get_json(
                     TREE_URL + '?' + _DATA_TEMPLATE.format(node_id),
-                    headers=[{'Cookie': token_cookie}, {'Cookie': 'KR_language=en'}],
+                    headers=[{'Cookie': session.cookie_header}, {'Cookie': 'KR_language=en'}],
                     socks5_proxy=self._socks5_proxy,
+                    user_agent=session.user_agent,
                 )
                 if isinstance(members, dict) and members.get('errorMessage'):
                     if members['errorMessage'] == 'Not a downline member':
@@ -183,8 +203,8 @@ class AtomyClient:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _authenticate(self, auth: tuple[str, str]) -> tuple[str, str]:
-        """Returns (cookie_token, actual_username).
+    def _authenticate(self, auth: tuple[str, str]) -> tuple[AtomySession, str]:
+        """Returns (session, actual_username).
 
         Walks up the sponsor chain when the current user's login fails.
 
@@ -192,8 +212,8 @@ class AtomyClient:
         """
         username, password = auth
         try:
-            token = self._token_manager.get_token(username, password)
-            return token, username
+            session = self._token_manager.get_session(username, password)
+            return session, username
         except AtomyLoginError:
             self._logger.debug("Login failed for %s, trying parent auth", username)
             try:

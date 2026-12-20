@@ -9,6 +9,7 @@ matched by the old broad regex and misidentified as an HTTP status code (e.g.
 import sys
 import os
 import unittest
+from unittest.mock import MagicMock
 
 # Make common/ importable when running from the project root or this file directly.
 _project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -137,6 +138,37 @@ class TestGetJsonStatusRegex(unittest.TestCase):
         result = get_json('https://kr.atomy.com/test',
                           get_data=_mock_curl('{"ok": true}', stderr))
         self.assertEqual(result, {'ok': True})
+
+
+class TestGetJsonUserAgent(unittest.TestCase):
+    """get_json passes the User-Agent on to the request"""
+
+    _OK = "< HTTP/2 200 \n"
+
+    def test_user_agent_is_passed_to_get_data(self):
+        get_data = MagicMock(return_value=('[]', self._OK))
+
+        get_json('https://kr.atomy.com/test', get_data=get_data, user_agent='UA/1.0')
+
+        self.assertEqual(get_data.call_args.kwargs['user_agent'], 'UA/1.0')
+
+    def test_no_user_agent_keeps_get_data_signature(self):
+        """Callers pass get_data callables that don't take user_agent"""
+        def get_data(url, method, raw_data, headers, retries, socks5_proxy,
+                     ignore_ssl_check):
+            return '[]', self._OK
+
+        self.assertEqual(get_json('https://kr.atomy.com/test', get_data=get_data), [])
+
+    def test_retry_keeps_proxy_and_user_agent(self):
+        get_data = MagicMock(side_effect=[('not json', self._OK), ('[]', self._OK)])
+
+        get_json('https://kr.atomy.com/test', get_data=get_data, retries=1,
+                 socks5_proxy='localhost:9050', user_agent='UA/1.0')
+
+        retry = get_data.call_args_list[1].kwargs
+        self.assertEqual(retry['socks5_proxy'], 'localhost:9050')
+        self.assertEqual(retry['user_agent'], 'UA/1.0')
 
 
 if __name__ == '__main__':

@@ -19,7 +19,8 @@ for _p in (_project_root, _nb_root):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from common.exceptions import HTTPError
+from common.exceptions import AtomyLoginError, HTTPError
+from common.utils.atomy_login import AtomyLoginClient, AtomySession
 from nb_exceptions import NoParentException
 import atomy_client as _atomy_client_module
 from atomy_client import AtomyClient, TokenManager
@@ -29,13 +30,19 @@ from atomy_client import AtomyClient, TokenManager
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
 
-def _make_client(get_parent_auth=None):
+def _make_session(cookie_header='JSESSIONID=fake-token', user_agent='UA/1.0'):
+    """Returns a session as the Atomy Login service would."""
+    return AtomySession(cookies=[{'name': 'JSESSIONID', 'value': 'fake-token'}],
+                        user_agent=user_agent, cookie_header=cookie_header)
+
+
+def _make_client(get_parent_auth=None, socks5_proxy=''):
     """Returns an AtomyClient with a mock TokenManager."""
     token_mgr = MagicMock(spec=TokenManager)
-    token_mgr.get_token.return_value = 'JSESSIONID=fake-token'
+    token_mgr.get_session.return_value = _make_session()
     if get_parent_auth is None:
         get_parent_auth = MagicMock(side_effect=NoParentException('root'))
-    return AtomyClient(token_mgr, get_parent_auth), token_mgr
+    return AtomyClient(token_mgr, get_parent_auth, socks5_proxy=socks5_proxy), token_mgr
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +157,104 @@ class TestFetchTreeRetry(unittest.TestCase):
 
         get_parent_auth.assert_called_once_with('user')
         self.assertEqual(result, members)
+
+
+class TestFetchTreeSession(unittest.TestCase):
+    """The tree is requested with the login service's session. Its Cloudflare
+    clearance cookie is bound to the User-Agent and exit IP it was obtained
+    with, so both must be used for the request."""
+
+    def test_request_uses_session_cookie_user_agent_and_proxy(self):
+        client, _ = _make_client(socks5_proxy='localhost:9050')
+
+        with patch.object(_atomy_client_module, 'get_json', return_value=[]) as mock_gj:
+            client.fetch_tree('12046345', ('user', 'pass'))
+
+        kwargs = mock_gj.call_args.kwargs
+        self.assertIn({'Cookie': 'JSESSIONID=fake-token'}, kwargs['headers'])
+        self.assertEqual(kwargs['user_agent'], 'UA/1.0')
+        self.assertEqual(kwargs['socks5_proxy'], 'localhost:9050')
+
+    def test_proxy_scheme_is_stripped_for_curl(self):
+        """curl's --socks5 takes host:port without a scheme"""
+        client, _ = _make_client(socks5_proxy='socks5://localhost:9050')
+
+        with patch.object(_atomy_client_module, 'get_json', return_value=[]) as mock_gj:
+            client.fetch_tree('12046345', ('user', 'pass'))
+
+        self.assertEqual(mock_gj.call_args.kwargs['socks5_proxy'], 'localhost:9050')
+
+    def test_login_rejected_walks_up_auth_chain(self):
+        parent_auth = ('PARENT', 'parentpass')
+        get_parent_auth = MagicMock(return_value=parent_auth)
+        client, token_mgr = _make_client(get_parent_auth=get_parent_auth)
+        token_mgr.get_session.side_effect = [AtomyLoginError('user'), _make_session()]
+
+        with patch.object(_atomy_client_module, 'get_json', return_value=[]):
+            client.fetch_tree('12046345', ('user', 'pass'))
+
+        self.assertEqual(token_mgr.get_session.call_args_list,
+                         [call('user', 'pass'), call('PARENT', 'parentpass')])
+
+
+class TestTokenManager(unittest.TestCase):
+    """TokenManager gets sessions from the Atomy Login service."""
+
+    def _make_manager(self, socks5_proxy='localhost:9050'):
+        login_client = MagicMock(spec=AtomyLoginClient)
+        login_client.login.return_value = _make_session()
+        return TokenManager(login_client, socks5_proxy=socks5_proxy), login_client
+
+    def test_logs_in_via_service_with_proxy_and_reuse(self):
+        manager, login_client = self._make_manager()
+
+        session = manager.get_session('user', 'pass')
+
+        login_client.login.assert_called_once_with(
+            'user', 'pass', socks5_proxy='localhost:9050', reuse=True)
+        self.assertEqual(session.cookie_header, 'JSESSIONID=fake-token')
+
+    def test_session_is_cached_per_user(self):
+        manager, login_client = self._make_manager()
+
+        manager.get_session('user', 'pass')
+        manager.get_session('user', 'pass')
+        manager.get_session('other', 'pass')
+
+        self.assertEqual(login_client.login.call_count, 2)
+
+    def test_invalidated_session_is_not_reused_by_service(self):
+        """After Atomy rejects a session (302) the service must log in anew
+        instead of returning the same expired session."""
+        manager, login_client = self._make_manager()
+
+        manager.get_session('user', 'pass')
+        manager.invalidate('user')
+        manager.get_session('user', 'pass')
+        manager.invalidate('user')
+        manager.get_session('user', 'pass')
+
+        self.assertEqual([c.kwargs['reuse'] for c in login_client.login.call_args_list],
+                         [True, False, False])
+
+    def test_invalidation_affects_only_that_user(self):
+        manager, login_client = self._make_manager()
+
+        manager.get_session('user', 'pass')
+        manager.invalidate('user')
+        manager.get_session('other', 'pass')
+        manager.get_session('user', 'pass')
+
+        self.assertEqual([(c.args[0], c.kwargs['reuse'])
+                          for c in login_client.login.call_args_list],
+                         [('user', True), ('other', True), ('user', False)])
+
+    def test_rejected_credentials_propagate(self):
+        manager, login_client = self._make_manager()
+        login_client.login.side_effect = AtomyLoginError('user')
+
+        with self.assertRaises(AtomyLoginError):
+            manager.get_session('user', 'pass')
 
 
 if __name__ == '__main__':

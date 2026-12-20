@@ -110,12 +110,16 @@ def invoke_curl(url: str, raw_data: str='', headers=[],
 
 def get_json(url, raw_data=None, headers=[], method='GET', retries=0,
              get_data: Callable=invoke_curl, ignore_ssl_check=False,
-             socks5_proxy=''
+             socks5_proxy='', user_agent: str | None = None
              ):
+    # user_agent is passed only when given: callers' own get_data callables
+    # may not take it
+    extra_args = {'user_agent': user_agent} if user_agent else {}
     stdout, stderr = get_data(url, method=method, raw_data=raw_data,
         headers=headers + [{'Content-Type': 'application/json'}],
         retries=retries,
-        ignore_ssl_check=ignore_ssl_check, socks5_proxy=socks5_proxy)
+        ignore_ssl_check=ignore_ssl_check, socks5_proxy=socks5_proxy,
+        **extra_args)
     try:
         return json.loads(stdout)
     except json.JSONDecodeError:
@@ -131,7 +135,7 @@ def get_json(url, raw_data=None, headers=[], method='GET', retries=0,
             logging.warning("Couldn't get json from URL %s. Will retry %s more time%s",
                             url, retries, 's' if retries > 1 else '')
             return get_json(url, raw_data, headers, method, retries - 1, get_data,
-                            ignore_ssl_check)
+                            ignore_ssl_check, socks5_proxy, user_agent)
         logging.exception("Couldn't get JSON out of response")
         logging.error("STDOUT: %s", stdout)
         logging.error("STDERR: %s", stderr)

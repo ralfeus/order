@@ -22,6 +22,7 @@ from neomodel import config
 from tqdm_loggable.tqdm_logging import tqdm_logging
 
 import common.utils.logging as logging
+from common.utils.atomy_login import AtomyLoginClient
 from atomy_client import AtomyClient, TITLES, TokenManager
 from node_repository import NodeRepository
 from state_server import StateServer
@@ -59,6 +60,7 @@ def build_network(
     socks5_proxy: str = '',
     last_updated: Optional[date] = None,
     repeat: bool = False,
+    atomy_login_url: Optional[str] = None,
     **_kwargs,
 ) -> None:
     """Builds (or updates) the Atomy member network tree in Neo4j.
@@ -76,6 +78,8 @@ def build_network(
     :param date last_updated: Only update nodes whose ``when_updated`` is
         strictly before this date.  Defaults to today.
     :param bool repeat: Keep re-running until no outdated nodes remain.
+    :param str atomy_login_url: URL of the Atomy Login service. Defaults to
+        the ``ATOMY_LOGIN_URL`` environment variable.
     """
     logger = logging.getLogger('build_network')
 
@@ -87,7 +91,7 @@ def build_network(
     effective_last_updated = last_updated or date.today()
 
     repo = NodeRepository(TITLES)
-    token_manager = TokenManager(socks5_proxy=socks5_proxy)
+    token_manager = TokenManager(_login_client(atomy_login_url), socks5_proxy=socks5_proxy)
     client = AtomyClient(token_manager, repo.get_parent_auth, socks5_proxy=socks5_proxy)
     crawler = TreeCrawler(client, repo, max_threads, profile=profile)
 
@@ -128,6 +132,7 @@ def find_parent(
     root_id: str = 'S5832131',
     max_threads: int = 10,
     socks5_proxy: str = '',
+    atomy_login_url: Optional[str] = None,
     **_kwargs,
 ) -> Optional[str]:
     """Crawls the tree to find the direct parent of *target_id*.
@@ -141,12 +146,14 @@ def find_parent(
     :param str root_id: Atomy ID of the tree root to start from.
     :param int max_threads: Maximum number of concurrent worker threads.
     :param str socks5_proxy: SOCKS5 proxy address, e.g. ``localhost:9050``.
+    :param str atomy_login_url: URL of the Atomy Login service. Defaults to
+        the ``ATOMY_LOGIN_URL`` environment variable.
     :returns: Atomy ID of the direct parent, or ``None`` if not found.
     """
     logger = logging.getLogger('find_parent')
 
     repo = NodeRepository(TITLES)
-    token_manager = TokenManager(socks5_proxy=socks5_proxy)
+    token_manager = TokenManager(_login_client(atomy_login_url), socks5_proxy=socks5_proxy)
     client = AtomyClient(token_manager, repo.get_parent_auth, socks5_proxy=socks5_proxy)
     crawler = TreeCrawler(client, repo, max_threads)
 
@@ -166,6 +173,19 @@ def find_parent(
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+def _login_client(atomy_login_url: Optional[str]) -> AtomyLoginClient:
+    """Returns the Atomy Login service client.
+
+    :raises ValueError: when no service URL is given or configured.
+    """
+    url = (atomy_login_url or os.environ.get('ATOMY_LOGIN_URL') or '').strip()
+    if not url:
+        raise ValueError(
+            "The Atomy Login service URL isn't set: "
+            "pass --atomy_login_url or set ATOMY_LOGIN_URL")
+    return AtomyLoginClient(url, logger=logging.getLogger('AtomyLoginClient'))
+
 
 def _load_roots_file(path: str) -> list[tuple[str, tuple[str, str]]]:
     """Parses a tab-separated roots file into the traversal-list format."""
@@ -213,6 +233,8 @@ if __name__ == '__main__':
                         help='SOCKS5 proxy address (e.g. localhost:9050)')
     parser.add_argument('--repeat', action='store_true', default=False,
                         help='Repeat until no outdated nodes remain')
+    parser.add_argument('--atomy_login_url', default=os.environ.get('ATOMY_LOGIN_URL'),
+                        help='Atomy Login service URL (default: $ATOMY_LOGIN_URL)')
 
     if os.environ.get('TERM_PROGRAM') == 'vscode':
         # Convenient defaults when launching from the VS Code debugger
@@ -242,6 +264,7 @@ if __name__ == '__main__':
             root_id=args.root_id or 'S5832131',
             max_threads=args.max_threads,
             socks5_proxy=args.socks5_proxy,
+            atomy_login_url=args.atomy_login_url,
         )
         print(result)
     else:
