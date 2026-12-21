@@ -10,7 +10,9 @@ from celery.schedules import crontab
 from app.models.file import File
 from app import celery, db
 from app.utils.log_file import maintain_log_files
+from common.exceptions import AtomyLoginError
 from common.utils.atomy import URL_BASE
+from common.utils.atomy_login import AtomyLoginClient, AtomyLoginServiceError
 from common.utils.aza import AzaLoginError
 from product_importer import get_atomy_products
 from product_importer.aza import VENDOR as AZA_VENDOR, get_aza_products
@@ -46,9 +48,25 @@ def import_products():
     from flask import current_app
 
     logger = get_task_logger('import_products')
+    login_url = str(current_app.config.get('ATOMY_LOGIN_URL') or '').strip()
+    username = current_app.config.get('ATOMY_IMPORT_LOGIN')
+    password = current_app.config.get('ATOMY_IMPORT_PASSWORD')
+    if not login_url or not username or not password:
+        logger.error("ATOMY_LOGIN_URL, ATOMY_IMPORT_LOGIN and ATOMY_IMPORT_PASSWORD "
+                     "must be configured to import Atomy products")
+        return
+    socks5_proxy = str(current_app.config.get('SOCKS5_PROXY') or '').strip()
     logger.info("Starting products import")
+    try:
+        # No browser consumes the session, so one obtained earlier is reused
+        session = AtomyLoginClient(login_url, logger=logger).login(
+            username, str(password), socks5_proxy=socks5_proxy, reuse=True)
+    except (AtomyLoginError, AtomyLoginServiceError) as ex:
+        logger.error("Couldn't log in to Atomy to import products: %s", ex)
+        return
     vendor_products = get_atomy_products(
-        current_app.config.get('PRODUCT_IMPORT_URL', URL_BASE), logger=logger)
+        current_app.config.get('PRODUCT_IMPORT_URL', URL_BASE), session,
+        socks5_proxy=socks5_proxy, logger=logger)
     try:
         db.session.commit() #type: ignore
     except:

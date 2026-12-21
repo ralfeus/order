@@ -1,14 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 import sys
-from typing import Any, Optional
+from typing import Any
 from bs4 import BeautifulSoup
 from tqdm import tqdm
 
-from common.utils.atomy import atomy_login2, set_language
 from common.utils import get_document, get_json
+from common.utils.atomy_login import AtomyLoginClient, AtomySession
 
 URL_SUFFIX = '_siteId=kr&_deviceType=pc&locale=ko-KR'
 
@@ -23,15 +25,47 @@ def get_atomy_images(item_code):
 
     return image_url
 
-def get_atomy_products(url_base: str, with_description: bool=False, 
-                       socks5_proxy: str='', logger: logging.Logger=logging.root
+@dataclass(frozen=True)
+class _AtomyRequester:
+    """Requests Atomy pages within a session obtained from the Atomy Login
+    service. The Cloudflare clearance cookie is bound to the User-Agent and
+    the exit IP it was obtained with, so every request carries the session's
+    cookies and User-Agent and goes through the same proxy."""
+    session: AtomySession
+    #: The proxy the session was obtained through (host:port or URL)
+    socks5_proxy: str = ''
+
+    @property
+    def _headers(self) -> list[dict[str, str]]:
+        cookies = '; '.join(c for c in (self.session.cookie_header, 'KR_language=en') if c)
+        return [{"Cookie": cookies}]
+
+    @property
+    def _curl_args(self) -> dict[str, str]:
+        # curl's --socks5 takes host:port without a scheme
+        return {'socks5_proxy': (self.socks5_proxy or '').split('://', 1)[-1],
+                'user_agent': self.session.user_agent}
+
+    def get_document(self, url: str) -> BeautifulSoup:
+        return get_document(url, headers=self._headers, **self._curl_args)
+
+    def get_json(self, url: str, raw_data: str, headers: list[dict[str, str]]) -> Any:
+        return get_json(url, raw_data=raw_data, headers=self._headers + headers,
+                        **self._curl_args)
+
+def get_atomy_products(url_base: str, session: AtomySession,
+                       with_description: bool=False, socks5_proxy: str='',
+                       logger: logging.Logger=logging.root
                        ) -> list[dict[str, Any]]:
+    """Gets Atomy products using the session from the Atomy Login service.
+
+    :param socks5_proxy: the proxy the session was obtained through. Atomy is
+        requested through it as the session is bound to the exit IP"""
     global URL_SUFFIX
     URL_SUFFIX = URL_SUFFIX.replace('ko-KR', 'en-KR')
-    jwt = atomy_login2('23426444', 'atomy#01', socks5_proxy)
-    set_language('en', jwt, socks5_proxy)
+    requester = _AtomyRequester(session, socks5_proxy)
     logger.info("Getting core products list")
-    core_products = _get_products_list(url_base, jwt)
+    core_products = _get_products_list(url_base, requester)
     logger.info("Got %s core products", len(core_products))
     result = []
     id_set = set()
@@ -40,8 +74,8 @@ def get_atomy_products(url_base: str, with_description: bool=False,
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Submit all tasks
         future_to_product = {
-            executor.submit(_get_product, core_product, url_base, jwt, 
-                            with_description, id_set, logger, socks5_proxy): core_product
+            executor.submit(_get_product, core_product, url_base, requester,
+                            with_description, id_set, logger): core_product
             for core_product in core_products
         }
         
@@ -59,10 +93,10 @@ def get_atomy_products(url_base: str, with_description: bool=False,
                 logger.warning(f"Error processing product {core_product.get('id', 'unknown')}: {e}")
     return result
 
-def _get_product(core_product: dict[str, Any], url_base: str, jwt: str, 
+def _get_product(core_product: dict[str, Any], url_base: str,
+                 requester: _AtomyRequester,
                  with_description: bool, id_set: set,
-                 logger: logging.Logger,
-                 socks5_proxy: Optional[str]=None
+                 logger: logging.Logger
                  ) -> list[dict[str, Any]]:
     """Process a single core product and return processed product data.
     
@@ -70,7 +104,7 @@ def _get_product(core_product: dict[str, Any], url_base: str, jwt: str,
     """
     try:
         logger.info(f"Getting product options for {core_product['id']}")
-        options = _get_product_options(core_product['id'], url_base)
+        options = _get_product_options(core_product['id'], url_base, requester)
         if len(options) == 1:
             to_add = [core_product]
         else:
@@ -91,7 +125,7 @@ def _get_product(core_product: dict[str, Any], url_base: str, jwt: str,
             if to_add_item['id'] not in id_set:
                 if with_description:
                     desc_items = _get_description(
-                        url_base, core_product['id'], jwt, socks5_proxy)
+                        url_base, core_product['id'], requester)
                     to_add_item['description'] = desc_items #TODO [0]
                 processed_products.append(to_add_item)
         return processed_products
@@ -101,31 +135,27 @@ def _get_product(core_product: dict[str, Any], url_base: str, jwt: str,
         logger.warning(str(e))
         return []
 
-def _get_description(url_base: str, product_id: str, jwt: str, 
-                     socks5_proxy: Optional[str] = None) -> str:
-    result = get_document(f"{url_base}/product/{product_id}", 
-                      headers=[{"Cookie": jwt}])
+def _get_description(url_base: str, product_id: str,
+                     requester: _AtomyRequester) -> str:
+    result = requester.get_document(f"{url_base}/product/{product_id}")
     desc_element = result.select('.product-detail-info')[0]
     desc_html = desc_element.decode_contents()
     # description, metadata = convert_with_metadata(desc_html)
     #TODO: Extract image URLs from metadata and return them as well
     return desc_html #, [img['src'] for img in metadata.get('images', [])]
 
-def _get_products_list(url_base: str, jwt:str='') -> list[dict[str, Any]]:
+def _get_products_list(url_base: str, requester: _AtomyRequester
+                       ) -> list[dict[str, Any]]:
     url_template = "{}/search/searchGoodsList?sortType=POPULAR&pageIdx={}"
     products = []
     try:
-        doc = get_document(
-            url_template.format(url_base, 1), headers=[{"Cookie": jwt}]
-        )
+        doc = requester.get_document(url_template.format(url_base, 1))
         total = int(str(doc.select('[name=totalCount]')[0]['value']))
         rows_per_page = int(str(doc.select('[name=rowsPerPage]')[0]['value']))
         pages = math.ceil(total / rows_per_page)
         for page in tqdm(range (1, pages + 1)):
-            products_page = get_document(
-                url_template.format(url_base, page),
-                headers=[{"Cookie": jwt}],
-            )
+            products_page = requester.get_document(
+                url_template.format(url_base, page))
             products += _get_products(products_page)
         return products
     except Exception as ex:
@@ -145,11 +175,12 @@ def _get_products(products_page: BeautifulSoup):
         if len(i.select(".prc_ori>b")) > 0
     ]
 
-def _get_product_options(product_id, url_base: str, jwt:str='') -> list[dict[str, Any]]:
+def _get_product_options(product_id, url_base: str, requester: _AtomyRequester
+                         ) -> list[dict[str, Any]]:
     try:
-        options = get_json(
+        options = requester.get_json(
             f"{url_base}/goods/itemStatus",
-            headers=[{"Cookie": jwt}, {"Content-Type": 'application/x-www-form-urlencoded'}],
+            headers=[{"Content-Type": 'application/x-www-form-urlencoded'}],
             raw_data=f'goodsNo={product_id}&goodsTypeCd=101'
         )
         return list(options.values()) if isinstance(options, dict) else options
@@ -157,5 +188,10 @@ def _get_product_options(product_id, url_base: str, jwt:str='') -> list[dict[str
         raise Exception(f"Couldn't get options for product {product_id}: {ex}")
 
 if __name__ == "__main__":
-    url_base = sys.argv[1]
-    print(json.dumps(get_atomy_products(url_base)))
+    # Usage: ATOMY_LOGIN_URL=... ATOMY_IMPORT_LOGIN=... ATOMY_IMPORT_PASSWORD=...
+    #        [SOCKS5_PROXY=host:port] python -m product_importer.import_products <url_base>
+    _proxy = os.environ.get('SOCKS5_PROXY', '')
+    _session = AtomyLoginClient(os.environ['ATOMY_LOGIN_URL']).login(
+        os.environ['ATOMY_IMPORT_LOGIN'], os.environ['ATOMY_IMPORT_PASSWORD'],
+        socks5_proxy=_proxy, reuse=True)
+    print(json.dumps(get_atomy_products(sys.argv[1], _session, socks5_proxy=_proxy)))

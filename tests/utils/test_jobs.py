@@ -7,20 +7,44 @@ from app import db
 import app.jobs as jobs
 import app.products.models as p
 from app.models.file import File
-    
+from common.exceptions import AtomyLoginError
+from common.utils.atomy_login import AtomyLoginServiceError, AtomySession
+
+ATOMY_IMPORT_CONFIG = {
+    'ATOMY_LOGIN_URL': 'http://atomy-login:8000',
+    'ATOMY_IMPORT_LOGIN': '12345678',
+    'ATOMY_IMPORT_PASSWORD': 'secret',
+    'SOCKS5_PROXY': 'proxy:1080',
+}
+SESSION = AtomySession(cookies=[{'name': 'JSESSIONID', 'value': 'abc'}],
+                       user_agent='UA/1.0', cookie_header='JSESSIONID=abc')
+
+def _mock_atomy_login(test: BaseTestCase):
+    '''Configures the Atomy products import and replaces the login service
+    client with a mock returning SESSION. Returns the mocked client class'''
+    test.app.config.update(ATOMY_IMPORT_CONFIG)
+    def _restore_config():
+        for key in ATOMY_IMPORT_CONFIG:
+            test.app.config.pop(key, None)
+    test.addCleanup(_restore_config)
+    patcher = patch('app.jobs.AtomyLoginClient')
+    login_client = patcher.start()
+    test.addCleanup(patcher.stop)
+    login_client.return_value.login.return_value = SESSION
+    return login_client
+
 class TestJobs(BaseTestCase):
     def setUp(self):
         super().setUp()
 
         db.create_all()
+        self.login_client = _mock_atomy_login(self)
 
     @patch('app.jobs.save_image')
-    @patch('product_importer.import_products.set_language')
-    @patch('product_importer.import_products.atomy_login2')
     @patch('product_importer.import_products.get_json')
     @patch('product_importer.import_products.get_document')
-    def test_import_products(self, get_document, get_json, atomy_login2, set_language, save_image):
-        atomy_login2.return_value = None
+    def test_import_products(self, get_document, get_json, save_image):
+        login_client = self.login_client
         get_document.return_value = BeautifulSoup('''
             <div class="gdsList n5">
                 <input type="hidden" name="pageIdx" value="1">
@@ -81,6 +105,45 @@ class TestJobs(BaseTestCase):
         jobs.import_products()
         product = db.session.get(p.Product, ('000', 'Atomy'))
         self.assertEqual(product.vendor_id, '000')
+        # Logs in via the login service through the same proxy
+        login_client.assert_called_once()
+        self.assertEqual(login_client.call_args.args[0], 'http://atomy-login:8000')
+        login_client.return_value.login.assert_called_once_with(
+            '12345678', 'secret', socks5_proxy='proxy:1080', reuse=True)
+        # Atomy is requested with the session's cookie and User-Agent through
+        # the same proxy, as the Cloudflare clearance cookie is bound to both
+        self.assertTrue(get_document.call_args_list)
+        for call in get_document.call_args_list + get_json.call_args_list:
+            self.assertIn({'Cookie': 'JSESSIONID=abc; KR_language=en'},
+                          call.kwargs['headers'])
+            self.assertEqual(call.kwargs['user_agent'], 'UA/1.0')
+            self.assertEqual(call.kwargs['socks5_proxy'], 'proxy:1080')
+
+    @patch('app.jobs.get_atomy_products')
+    def test_import_products_without_login_service(self, get_atomy_products):
+        self.app.config['ATOMY_LOGIN_URL'] = ''
+        jobs.import_products()
+        self.login_client.assert_not_called()
+        get_atomy_products.assert_not_called()
+
+    @patch('app.jobs.get_atomy_products')
+    def test_import_products_without_credentials(self, get_atomy_products):
+        self.app.config.pop('ATOMY_IMPORT_PASSWORD')
+        jobs.import_products()
+        self.login_client.assert_not_called()
+        get_atomy_products.assert_not_called()
+
+    @patch('app.jobs.get_atomy_products')
+    def test_import_products_login_failure_keeps_products(self, get_atomy_products):
+        self.try_add_entity(p.Product(id='000', available=True, synchronize=True))
+        for error in (AtomyLoginError(username='12345678', message='rejected'),
+                      AtomyLoginServiceError('browser down', retryable=True)):
+            with self.subTest(error=type(error).__name__):
+                self.login_client.return_value.login.side_effect = error
+                jobs.import_products()
+                get_atomy_products.assert_not_called()
+                self.assertTrue(db.session.get(p.Product, ('000', 'Atomy')).available)
+
     @patch('app.jobs.save_image')
     @patch('app.jobs.get_atomy_products')
     def test_import_products_keeps_uploaded_image(self, get_atomy_products, save_image):
@@ -193,6 +256,7 @@ class TestSyncProducts(BaseTestCase):
             p.Product(id='000123', vendor='AtomyAza', name='AZA 123', price=2),
             p.Product(id='555', vendor='AtomyAza', name='AZA 555', price=5),
         ])
+        _mock_atomy_login(self)
 
     def _get(self, key):
         db.session.expire_all()
