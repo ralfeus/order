@@ -12,9 +12,17 @@ from bs4 import BeautifulSoup
 from common.exceptions import AtomyLoginError, HTTPError
 
 
-def get_document(url, headers=[], raw_data: str='') -> BeautifulSoup:
+def get_document(url, headers=[], raw_data: str='', socks5_proxy: str='',
+                 user_agent: str='') -> BeautifulSoup:
+    '''Gets the page as a parsed document.
+
+    :param socks5_proxy: proxy as curl's `--socks5` takes it (host:port).
+        Empty means a direct connection
+    :param user_agent: User-Agent to send. Empty means the default one'''
     logger = logging.getLogger('utils.get_document_from_url')
-    stdout, stderr = invoke_curl(url=url, headers=headers, raw_data=raw_data)
+    user_agent = user_agent or DEFAULT_USER_AGENT
+    stdout, stderr = invoke_curl(url=url, headers=headers, raw_data=raw_data,
+                                 socks5_proxy=socks5_proxy, user_agent=user_agent)
     try:
         if re.search('HTTP.*? (200|304)', stderr):
             cleaned_string = re.sub(
@@ -25,14 +33,14 @@ def get_document(url, headers=[], raw_data: str='') -> BeautifulSoup:
         if 'Could not resolve host' in stderr:
             logger.warning("Couldn't resolve host name for %s. Will try in 10 seconds", url)
             sleep(10)
-            return get_document(url, headers, raw_data)
+            return get_document(url, headers, raw_data, socks5_proxy, user_agent)
         if re.search('HTTP.* 302', stderr) and \
             re.search('location: /v2/Home/Account/Login', stderr):
             raise AtomyLoginError()
         if re.search(r'HTTP.*? 50\d', stderr):
             logger.warning('Server has returned HTTP 50*. Will try in 10 seconds')
             sleep(10)
-            return get_document(url, headers, raw_data)
+            return get_document(url, headers, raw_data, socks5_proxy, user_agent)
 
         raise Exception("Couldn't get page", stderr)
     except TypeError:
