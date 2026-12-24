@@ -3,6 +3,7 @@ All HTTP traffic is faked with fixtures from tests/purchase/fixtures/atomy_aza''
 from datetime import date, datetime, timedelta
 import json
 import os
+import re
 from typing import Callable, Optional, Union
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -215,8 +216,10 @@ class TestAtomyAzaClient(AzaTestCase):
     def test_add_to_cart_single_option_requires_no_option_id(self):
         '''Product with several options must refer to one of them'''
         self.try_add_entity(Product(id='100001', vendor='AtomyAza', name='Apple', price=1))
-        with self.assertRaises(ProductNotAvailableError):
+        with self.assertRaises(ProductNotAvailableError) as ctx:
             _add_to_cart(self._view_session(), self._op('100001'))
+        self.assertEqual(ctx.exception.message,
+                         'The product has multiple options and none was specified')
 
     def test_add_to_cart_site_error(self):
         session = self._view_session(cartsave=lambda u, p: '재고가 부족합니다.')
@@ -329,6 +332,38 @@ class TestAtomyAzaClient(AzaTestCase):
             _place_order(session, self._po(), 'Company 0001', {'100002': 1})
         self.assertIn('2026-10-18', str(ctx.exception))
         self.assertEqual(session.posted('/shop/orderformupdate.php'), [])
+
+    @staticmethod
+    def _orderform_without_dates(*pvs: str) -> str:
+        '''Order form without sales dates having PV totals of lines'''
+        form = re.sub(r'<input[^>]*name="sales_date"[^>]*>', '', _fixture('orderform.html'))
+        fields = ''.join(f'<input type="hidden" name="sum_pv[{i}]" value="{pv}">'
+                         for i, pv in enumerate(pvs))
+        return form.replace('<input type="hidden" name="sum_qty[0]"',
+                            fields + '<input type="hidden" name="sum_qty[0]"', 1)
+
+    def test_place_order_no_pv_has_no_sales_date(self):
+        '''The site offers no sales dates for products without PV'''
+        for buyout_date in [datetime(2026, 10, 17), None]:
+            with self.subTest(buyout_date):
+                self.suborder.buyout_date = buyout_date
+                session = self._order_session(
+                    orderform=lambda u, p: self._orderform_without_dates('0'))
+                _place_order(session, self._po(), 'Company 0001', {'100002': 1})
+                data = session.posted('/shop/orderformupdate.php')
+                self.assertEqual(len(data), 1)
+                self.assertNotIn('sales_date', data[0])
+
+    def test_place_order_no_sales_dates_with_pv(self):
+        '''Missing sales dates are fine only if the order surely has no PV'''
+        for pvs in [('850',), ('1,060',), ('0', '850'), ('',), ()]:
+            with self.subTest(pvs):
+                session = self._order_session(
+                    orderform=lambda u, p, pvs=pvs: self._orderform_without_dates(*pvs))
+                with self.assertRaises(PurchaseOrderError) as ctx:
+                    _place_order(session, self._po(), 'Company 0001', {'100002': 1})
+                self.assertIn('Sales date', str(ctx.exception))
+                self.assertEqual(session.posted('/shop/orderformupdate.php'), [])
 
     def test_place_order_unsupported_bank(self):
         self.company.bank_id = 'ST'

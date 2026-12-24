@@ -194,7 +194,8 @@ def _get_option(doc: BeautifulSoup, product_id: str, option_id: Optional[str]
         return _get_single_item(doc, product_id, option_id)
     if option_id is None:
         if len(options) > 1:
-            raise ProductNotAvailableError(product_id, "Product option isn't specified")
+            raise ProductNotAvailableError(
+                product_id, "The product has multiple options and none was specified")
         return options[0]
     option = next((o for o in options if o['io_no'] == option_id), None)
     if option is None:
@@ -295,6 +296,14 @@ def _check_order_form(form: Tag, quantities: dict[str, int],
         raise PurchaseOrderError(purchase_order, message=
             f"Order form products {lines} don't match ordered ones {quantities}", retry=True)
 
+def _has_no_pv(form: Tag) -> bool:
+    '''Whether every line of the order form surely has zero PV.
+    The site offers no sales dates for such orders'''
+    lines = form.select('input[name^="gs_id["]')
+    points = [_digits(str(element.get('value', '')))
+              for element in form.select('input[name^="sum_pv["]')]
+    return 0 < len(lines) == len(points) and all(p and int(p) == 0 for p in points)
+
 def _place_order(session: requests.Session, purchase_order: PurchaseOrder,
                  receiver_name: str, quantities: dict[str, int]) -> dict[str, Any]:
     '''Orders the products of the cart with virtual account payment.
@@ -309,7 +318,8 @@ def _place_order(session: requests.Session, purchase_order: PurchaseOrder,
     sales_dates = [str(r['value']) for r in form.select('input[name="sales_date"]')]
     sales_date = purchase_order.purchase_date.isoformat() if purchase_order.purchase_date \
         else dict(fields).get('sales_date', '')
-    if sales_date not in sales_dates:
+    has_sales_date = bool(sales_dates) or not _has_no_pv(form)
+    if has_sales_date and sales_date not in sales_dates:
         raise PurchaseOrderError(purchase_order, message=
             f"Sales date {sales_date} isn't available. Available dates are {sales_dates}")
     bank_code = BANK_CODES.get(str(purchase_order.company.bank_id))
@@ -318,8 +328,9 @@ def _place_order(session: requests.Session, purchase_order: PurchaseOrder,
             f"Bank {purchase_order.company.bank_id} isn't supported by AtomyAza")
     business_number = ''.join(part or '' for part in purchase_order.company.tax_id)
     address = purchase_order.address
+    if has_sales_date:
+        _set_field(fields, 'sales_date', sales_date)
     for name, value in {
-        'sales_date': sales_date,
         'ad_sel_addr': NEW_ADDRESS,
         'b_name': receiver_name,
         'b_cellphone': _digits(purchase_order.contact_phone),
